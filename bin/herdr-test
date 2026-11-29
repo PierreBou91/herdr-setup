@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# herdr-test: manual test sheets for Pierre, shown in Herdr's Test view.
+#   herdr-test --spec      the sheet format (read it before writing a sheet)
+#   herdr-test --check F   check a sheet without opening it
+#   herdr-test F           check it, then open it beside your pane
+# Works with the bash that ships with macOS (3.2); needs jq and awk.
+set -uo pipefail
+
+spec() {
+  cat <<'EOF'
+HERDR TEST SHEETS
+
+When Pierre has to try something by hand (a command in a terminal, a page in
+the browser, an app on a phone or the desktop), write a test sheet in the
+project and open it in Herdr's Test view:
+
+    herdr-test docs/tests/<topic>.md
+
+Run it from your own terminal (it needs $HC_TERMINAL_ID) in the project folder:
+commands in the sheet run in that folder. The view opens beside your pane. For
+each step Pierre marks Pass, Fail or Skip, writes notes and attaches files
+(screenshots, logs, exports: any file), then sends the results: they arrive in your terminal as a message,
+and the full results are written next to the sheet. Then the view closes.
+
+FORMAT (Markdown)
+
+    # Test: <what is being tested>                 required, the first line
+
+    Intro (optional): which build, branch or server; what to have ready.
+
+    Screenshot: <command>                           optional, see FILES AND SCREENSHOTS
+
+    ## <Step title>                                 one per step, titles unique
+    What to do, in plain Markdown.
+    ```sh
+    <commands>                                      optional; see COMMANDS
+    ```
+    Open: <url or file path>                        optional; an Open button
+    Expected: <what Pierre should see>              required in every step
+
+Rules
+- Every "## " heading is a step. Steps run top to bottom. Titles must be
+  unique: results are matched to steps by title.
+- Numbering is optional. If titles start with a number ("## 3. Login"), the view
+  and the results keep your numbers, so "see step 3" works; without numbers
+  steps are counted by position. Refer to other steps by their number or title.
+- Every step needs a line starting with "Expected:" (outside code blocks): one
+  concrete, observable outcome ("the timer shows 0:10", "the command prints
+  OK and exits 0"), not "it works".
+- One thing to check per step. Usually 3 to 10 steps. Put shared setup in the
+  first step (or the intro), not repeated in every step.
+- Write for someone who hasn't followed your work: name the screen, button,
+  URL or command; say where to look.
+- Don't put secrets in sheets: they are kept in the project.
+
+COMMANDS
+- A fenced block marked sh, bash, zsh, shell or console gets Run and Copy
+  buttons. Run opens a terminal pane below the view, in the folder you ran
+  herdr-test from, and leaves a shell there afterwards. Other blocks get Copy.
+- Commands must be safe to run as written, non-interactive where possible, and
+  idempotent (Pierre may run them twice). No "$ " prompts in the block.
+
+WEB PAGES AND FILES
+- "Open: http://localhost:5173/settings" gives an Open button (the default
+  browser, or the file's default app). Links in the text also open on click.
+
+FILES AND SCREENSHOTS
+- Pierre can attach any file to a step: drop it on the step, pick it, or attach
+  his latest screenshot (PrtSc). Files are copied into <sheet>.files/ next to the
+  sheet (named step<N>-<name>), and their paths are listed in the results under
+  "Files:": read them (images, logs, exports...). A step that only partly works
+  is marked Fail; his notes say what did work.
+- A "Screenshot: <command>" line in the intro adds a one-click Screenshot button
+  to every step. The command must write a PNG to stdout; it runs in the project
+  folder. For an Android phone:
+      Screenshot: adb -s <serial> exec-out screencap -p
+  (find the serial with "adb devices"; omit -s when only one device is plugged in).
+
+RESULTS AND RETESTS
+- The results are written to <sheet>.results.md next to the sheet (replaced on
+  each run). Keep sheets and results in the project as a record; commit them if
+  the project keeps such things.
+- Don't add a step for sending the results: he can't mark it before sending.
+- After fixing failures, update the sheet if needed and run herdr-test again.
+  Steps that passed last time are marked "passed last time" so Pierre can skip
+  them; delete <sheet>.results.md to start fresh.
+- If Pierre clicks "Can't test now", you get his reason instead: carry on
+  without the results and don't open the sheet again until he asks.
+
+EXAMPLE
+
+    # Test: export to CSV
+
+    Branch feat/csv-export, dev server running (`bun dev`).
+
+    ## 1. Export button is there
+    Open: http://localhost:5173/reports
+    Expected: an "Export CSV" button at the top right of the table.
+
+    ## 2. Exported file
+    Click Export CSV, then check the file:
+    ```sh
+    head -3 ~/Downloads/report-*.csv
+    ```
+    Expected: a header line "date,amount,category" then two data rows.
+EOF
+}
+
+# check <file>: prints problems (one per line) and returns 1 if any.
+check() {
+  awk '
+    function fail(msg) { print "line " NR ": " msg; bad = 1 }
+    BEGIN { fence = ""; steps = 0; title = 0; seen_text = 0 }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (fence != "") {
+        if (line ~ "^[ \t]*" fence) fence = ""
+        next
+      }
+      if (match(line, /^[ \t]*(```+|~~~+)/)) {
+        f = substr(line, RSTART, RLENGTH); gsub(/[ \t]/, "", f); fence = f; fence_line = NR
+        next
+      }
+      if (!seen_text && line ~ /[^ \t]/) {
+        seen_text = 1
+        if (line ~ /^# [^ \t]/) { title = 1; next }
+        fail("the first line must be the title: \"# Test: <what is being tested>\"")
+      }
+      if (line ~ /^##[ \t]*$/) { fail("a step heading without a title"); next }
+      if (line ~ /^## /) {
+        if (steps > 0 && !expected) print "step \"" name "\": no \"Expected:\" line"
+        if (steps > 0 && !expected) bad = 1
+        name = substr(line, 4); gsub(/^[ \t]+|[ \t]+$/, "", name)
+        if (name in names) fail("two steps are titled \"" name "\"; titles must be unique")
+        names[name] = 1; steps++; expected = 0
+        next
+      }
+      if (line ~ /^# / && title) fail("a second \"# \" title; steps use \"## \"")
+      if (steps > 0 && line ~ /^[ \t]*(\*\*)?Expected:?(\*\*)?:?[ \t]*[^ \t]/) expected = 1
+    }
+    END {
+      if (fence != "") { print "line " fence_line ": a code block is never closed"; bad = 1 }
+      if (!seen_text) { print "the sheet is empty"; bad = 1 }
+      else if (steps == 0) { print "no steps: each step starts with \"## <title>\""; bad = 1 }
+      else if (!expected) { print "step \"" name "\": no \"Expected:\" line"; bad = 1 }
+      exit bad
+    }' "$1"
+}
+
+case "${1:-}" in
+  --spec|-s) spec; exit 0 ;;
+  --check)
+    [ -f "${2:-}" ] || { echo "herdr-test: no such file: ${2:-}" >&2; exit 1; }
+    if out=$(check "$2"); then echo "OK: $2"; exit 0; fi
+    printf 'herdr-test: %s has problems (see herdr-test --spec):\n%s\n' "$2" "$out" >&2; exit 1 ;;
+  ""|-h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+[ $# -eq 1 ] || { echo "usage: herdr-test <sheet.md>   (herdr-test --spec for the format)" >&2; exit 2; }
+[ -f "$1" ] || { echo "herdr-test: no such file: $1" >&2; exit 1; }
+if ! out=$(check "$1"); then
+  printf 'herdr-test: %s has problems, not opened (see herdr-test --spec):\n%s\n' "$1" "$out" >&2; exit 1
+fi
+[ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-test: not inside a Herdr terminal (\$HC_TERMINAL_ID is unset)" >&2; exit 1; }
+file="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
+
+pane=$(herdr-app ls | jq -r --arg t "$HC_TERMINAL_ID" \
+  '[.spaces[].tabs[].terminals[] | select(.terminal == $t) | .pane] | first // empty')
+[ -n "$pane" ] || { echo "herdr-test: terminal $HC_TERMINAL_ID has no pane in Herdr" >&2; exit 1; }
+
+herdr-app do pane.split "$(jq -nc --arg p "$pane" --arg f "$file" --arg t "$HC_TERMINAL_ID" --arg c "$PWD" \
+  '{direction: "right", pane: $p, mod: "test", props: {file: $f, terminal: $t, cwd: $c}}')" >/dev/null
+echo "Test view opened beside $HC_TERMINAL_ID: $file"
+echo "Pierre's results will arrive here as a message; full results go to ${file%.md}.results.md"

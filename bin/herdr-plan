@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# herdr-plan <file>: open Herdr's Plan view on a plan file, beside the calling
+# agent's pane. Run from inside a Herdr terminal ($HC_TERMINAL_ID set).
+# The view follows the file as it changes, so open it once per plan.
+set -euo pipefail
+
+[ $# -eq 1 ] || { echo "usage: herdr-plan <plan.md>" >&2; exit 2; }
+[ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-plan: not inside a Herdr terminal (\$HC_TERMINAL_ID is unset)" >&2; exit 1; }
+[ -f "$1" ] || { echo "herdr-plan: no such file: $1" >&2; exit 1; }
+# Absolute path without GNU realpath -e (not on macOS).
+file="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
+
+pane=$(herdr-app ls | jq -r --arg t "$HC_TERMINAL_ID" \
+  '[.spaces[].tabs[].terminals[] | select(.terminal == $t) | .pane] | first // empty')
+[ -n "$pane" ] || { echo "herdr-plan: terminal $HC_TERMINAL_ID has no pane in Herdr" >&2; exit 1; }
+
+herdr-app do pane.split "$(jq -nc --arg p "$pane" --arg f "$file" --arg t "$HC_TERMINAL_ID" \
+  '{direction: "right", pane: $p, mod: "plan", props: {file: $f, terminal: $t, mode: "file"}}')" >/dev/null
+echo "Plan view opened beside $HC_TERMINAL_ID: $file"

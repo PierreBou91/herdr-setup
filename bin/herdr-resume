@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# herdr-resume: bring Claude agents (and chosen commands) back in their Herdr
+# terminals after a reboot, crash or logout.
+#
+# Herdr keeps each terminal across a reboot but gives it a plain shell: the
+# program that ran there (claude, a keep-awake command) isn't started again.
+# This script remembers what each terminal ran and types it back on request.
+#
+#   herdr-resume hook              Claude Code SessionStart/SessionEnd hook (reads
+#                                  the hook input on stdin; silent, always exits 0)
+#   herdr-resume snapshot          record every Claude agent running in Herdr now
+#   herdr-resume remember <t> [-- command...]
+#                                  rerun this command in <t> after a restart
+#                                  (default: what <t> is running now)
+#   herdr-resume forget <t>        stop bringing <t> back
+#   herdr-resume list              JSON: what can be brought back now
+#   herdr-resume run [--dry-run] <t>...
+#                                  bring those back, a few seconds apart
+#   herdr-resume boost             prints 1 if processor boost is on (Linux), else 0
+#
+# Records: ${XDG_STATE_HOME:-~/.local/state}/herdr-resume/<terminal>.json
+# Works with the bash that ships with macOS (3.2) and needs jq.
+set -uo pipefail
+
+# Type as the person would: hc tags text sent from an agent's terminal.
+unset HC_SCOPE
+self_terminal=${HC_TERMINAL_ID:-}
+unset HC_TERMINAL_ID
+
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-resume"
+GAP=${HERDR_RESUME_GAP:-4}   # seconds between two launches
+
+tmo() {   # tmo <seconds> <command...>: timeout where one exists (macOS has none built in)
+  local s=$1; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"
+  else "$@"; fi
+}
+
+is_shell() {
+  case "$(basename -- "${1:-}")" in
+    -*) return 0 ;;   # a login shell's argv0 (-zsh)
+    zsh|bash|sh|dash|fish|nu|ksh|tcsh|csh) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Flags worth keeping from a claude command line; everything else (a first
+# prompt, --continue, --resume <id>) is dropped. Prints them shell-quoted.
+keep_flags() {
+  local out=() a
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case "$a" in
+      --model|--permission-mode|--effort|--agent|--settings|--add-dir|--mcp-config|--fallback-model)
+        if [ $# -gt 0 ]; then out+=("$a" "$1"); shift; fi ;;
+      --model=*|--permission-mode=*|--effort=*|--agent=*|--settings=*|--add-dir=*|--mcp-config=*|--fallback-model=*|\
+      --dangerously-skip-permissions|--verbose|--ide|--chrome|--no-chrome)
+        out+=("$a") ;;
+      --resume|-r)
+        if [ $# -gt 0 ] && [[ "$1" != -* ]]; then shift; fi ;;
+    esac
+  done
+  if [ ${#out[@]} -gt 0 ]; then printf '%q ' "${out[@]}"; fi
+}
+
+flags_from_json() {   # flags_from_json <hc get json>
+  local args
+  args=$(jq -r '.foreground.argv as $a | if (($a[0] // "") | test("(^|/)claude$")) then $a[1:] else [] end | map(@sh) | join(" ")' <<<"$1" 2>/dev/null) || return 0
+  [ -n "$args" ] || return 0
+  eval "keep_flags $args"
+}
+
+write_record() {   # write_record <terminal> <json>
+  mkdir -p "$dir" || return 1
+  printf '%s\n' "$2" > "$dir/.$1.tmp" && mv -f "$dir/.$1.tmp" "$dir/$1.json"
+}
+
+record_claude() {   # record_claude <terminal> <session id> <cwd> <hc get json>
+  local t=$1 sid=$2 cwd=$3 j=$4 flags helper
+  flags=$(flags_from_json "$j"); flags=${flags% }
+  helper=$(jq -r 'if .parent then "true" else "false" end' <<<"$j" 2>/dev/null || echo false)
+  write_record "$t" "$(jq -nc --arg t "$t" --arg s "$sid" --arg c "$cwd" --arg f "$flags" \
+    --argjson h "${helper:-false}" --arg w "$(jq -r '.labels.where // ""' <<<"$j" 2>/dev/null)" \
+    --argjson at "$(date +%s)" \
+    '{kind: "claude", terminal: $t, session: $s, cwd: $c, flags: $f, helper: $h, where: $w, ended: false, at: $at}')"
+}
+
+cmd_hook() {
+  local input t ev sid cwd reason j f
+  input=$(cat)
+  t=$self_terminal
+  [ -n "$t" ] && command -v jq >/dev/null 2>&1 && command -v hc >/dev/null 2>&1 || return 0
+  ev=$(jq -r '.hook_event_name // empty' <<<"$input" 2>/dev/null)
+  sid=$(jq -r '.session_id // empty' <<<"$input" 2>/dev/null)
+  cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
+  f="$dir/$t.json"
+  case "$ev" in
+    SessionStart)
+      [ -n "$sid" ] || return 0
+      j=$(tmo 5 hc get "$t" --json 2>/dev/null) || return 0
+      record_claude "$t" "$sid" "${cwd:-$PWD}" "$j" ;;
+    SessionEnd)
+      # Only a deliberate exit (/exit, ctrl-d, logout) means "don't bring it
+      # back". A reboot or a kill leaves the record as it was.
+      reason=$(jq -r '.reason // empty' <<<"$input" 2>/dev/null)
+      case "$reason" in
+        prompt_input_exit|logout)
+          if [ -f "$f" ] && [ "$(jq -r '.session // empty' "$f" 2>/dev/null)" = "$sid" ]; then
+            write_record "$t" "$(jq -c '.ended = true' "$f")"
+          fi ;;
+      esac ;;
+  esac
+  return 0
+}
+
+cmd_snapshot() {
+  local t j pid argv0 sid cwd
+  for t in $(hc ls --json 2>/dev/null | jq -r '.terminals[] | select(.agent == "claude-code") | .address'); do
+    j=$(hc get "$t" --json 2>/dev/null) || continue
+    pid=$(jq -r '.foreground.pid // empty' <<<"$j")
+    argv0=$(jq -r '.foreground.argv[0] // empty' <<<"$j")
+    [ -n "$pid" ] && [ "$(basename -- "$argv0")" = claude ] || continue
+    sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+    cwd=$(jq -r '.cwd // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+    [ -n "$sid" ] || continue
+    # Leave a record the hook wrote for this same session alone (it's as good).
+    if [ "$(jq -r '.session // empty' "$dir/$t.json" 2>/dev/null)" = "$sid" ]; then continue; fi
+    record_claude "$t" "$sid" "${cwd:-$(jq -r '.foreground.cwd // .cwd' <<<"$j")}" "$j"
+  done
+}
+
+# The command line of the program the terminal's shell is running now.
+current_command() {   # current_command <hc get json>
+  local j=$1 shellpid pid ppid
+  shellpid=$(jq -r '.pid // empty' <<<"$j"); pid=$(jq -r '.foreground.pid // empty' <<<"$j")
+  [ -n "$pid" ] && [ -n "$shellpid" ] && [ "$pid" != "$shellpid" ] || return 1
+  # Walk up to the shell's direct child (the command typed, not its children).
+  while :; do
+    ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$ppid" ] || return 1
+    [ "$ppid" = "$shellpid" ] && break
+    [ "$ppid" -le 1 ] && return 1
+    pid=$ppid
+  done
+  if [ -r "/proc/$pid/cmdline" ]; then
+    local a=() x
+    while IFS= read -r -d '' x; do a+=("$x"); done < "/proc/$pid/cmdline"
+    [ ${#a[@]} -gt 0 ] && printf '%q ' "${a[@]}" | sed 's/ $//'
+  else
+    ps -o args= -p "$pid"   # macOS: no quoting kept; pass the command explicitly if it has spaces
+  fi
+}
+
+cmd_remember() {
+  local t=${1:-} j cmd cwd
+  [ -n "$t" ] || { echo "usage: herdr-resume remember <terminal> [-- command...]" >&2; return 2; }
+  shift
+  j=$(hc get "$t" --json 2>/dev/null) || { echo "herdr-resume: no terminal $t" >&2; return 1; }
+  if [ "${1:-}" = "--" ]; then shift; fi
+  if [ $# -gt 0 ]; then cmd=$(printf '%q ' "$@"); cmd=${cmd% }
+  else cmd=$(current_command "$j") || { echo "herdr-resume: $t isn't running a command; give one after --" >&2; return 1; }
+  fi
+  cwd=$(jq -r '.foreground.cwd // .cwd // ""' <<<"$j")
+  write_record "$t" "$(jq -nc --arg t "$t" --arg c "$cwd" --arg cmd "$cmd" \
+    --arg w "$(jq -r '.labels.where // ""' <<<"$j")" --argjson at "$(date +%s)" \
+    '{kind: "command", terminal: $t, command: $cmd, cwd: $c, where: $w, at: $at}')"
+  echo "$t: will rerun after a restart: $cmd"
+}
+
+cmd_forget() {
+  [ -n "${1:-}" ] || { echo "usage: herdr-resume forget <terminal>" >&2; return 2; }
+  rm -f "$dir/$1.json" && echo "$1: forgotten"
+}
+
+cmd_boost() {
+  local b=/sys/devices/system/cpu/cpufreq/boost
+  if [ -r "$b" ] && [ "$(cat "$b")" = 1 ]; then echo 1; else echo 0; fi
+}
+
+# The launch line typed into a terminal's shell for a record.
+launch_line() {   # launch_line <record json>
+  jq -r '"cd -- \(.cwd | @sh) && " + (if .kind == "claude"
+    then "claude --resume \(.session)" + (if .flags != "" then " " + .flags else "" end)
+    else .command end)' <<<"$1"
+}
+
+# One record: prints it as JSON with "ready" or why not, or nothing for a
+# record that is gone (its terminal closed: the record is removed).
+check_one() {   # check_one <record file>
+  local f=$1 r t j state argv0 why=""
+  r=$(cat "$f" 2>/dev/null) || return 0
+  t=$(jq -r '.terminal // empty' <<<"$r" 2>/dev/null) || return 0
+  [ -n "$t" ] || return 0
+  if ! j=$(hc get "$t" --json 2>/dev/null); then
+    # Remove the record only when the terminal is really gone; a core that is
+    # still starting after a boot must not wipe what we know.
+    [ "$(jq -r '.error.kind // empty' <<<"$j" 2>/dev/null)" = not_found ] && rm -f "$f"
+    return 0
+  fi
+  state=$(jq -r '.state // empty' <<<"$j")
+  if [ "$state" != live ]; then rm -f "$f"; return 0; fi
+  [ "$(jq -r '.kind' <<<"$r")" = claude ] && [ "$(jq -r '.helper' <<<"$r")" = true ] && return 0
+  [ "$(jq -r '.ended // false' <<<"$r")" = true ] && return 0
+  argv0=$(jq -r '.foreground.argv[0] // empty' <<<"$j")
+  is_shell "$argv0" || return 0   # running something (claude itself, the command): nothing to bring back
+  jq -c --arg line "$(launch_line "$r")" --arg where "$(jq -r '.labels.where // empty' <<<"$j")" \
+    '. + {line: $line, where: (if $where != "" then $where else .where end)}' <<<"$r"
+}
+
+cmd_list() {
+  cmd_snapshot
+  local f
+  {
+    for f in "$dir"/*.json; do [ -e "$f" ] && check_one "$f"; done
+  } | jq -sc '{boost: $boost, items: sort_by(.where)}' --argjson boost "$(cmd_boost)"
+}
+
+cmd_run() {
+  local dry=0 t f item n=0
+  if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+  for t in "$@"; do
+    f="$dir/$t.json"
+    [ -f "$f" ] || { echo "$t skipped: nothing recorded for it"; continue; }
+    item=$(check_one "$f")
+    [ -n "$item" ] || { echo "$t skipped: already running, or not to bring back"; continue; }
+    if [ $dry -eq 1 ]; then echo "$t would run: $(jq -r .line <<<"$item")"; continue; fi
+    if [ "$(cmd_boost)" = 1 ]; then echo "$t skipped: processor boost is on"; continue; fi
+    [ $n -gt 0 ] && sleep "$GAP"
+    n=$((n + 1))
+    if hc send "$t" "$(jq -r .line <<<"$item")" >/dev/null 2>&1; then
+      echo "$t brought back: $(jq -r .line <<<"$item")"
+    else
+      echo "$t failed: couldn't type into it; run: $(jq -r .line <<<"$item")"
+    fi
+  done
+}
+
+case "${1:-}" in
+  hook) shift; cmd_hook "$@" >/dev/null 2>&1; exit 0 ;;
+  snapshot) shift; cmd_snapshot ;;
+  remember) shift; cmd_remember "$@" ;;
+  forget) shift; cmd_forget "$@" ;;
+  list) shift; cmd_list ;;
+  run) shift; cmd_run "$@" ;;
+  boost) cmd_boost ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

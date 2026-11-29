@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Restart or bring back Claude agents",
+  "overlay": {
+    "kind": "dialog",
+    "width": 540
+  },
+  "palette": [
+    {
+      "title": "Restart or bring back Claude agents",
+      "command": "mod.open",
+      "args": {
+        "name": "restart-agents"
+      },
+      "words": "claude resume continue reload restart agents sessions claude.md hooks reboot bring back boot crash keep awake"
+    }
+  ]
+}
