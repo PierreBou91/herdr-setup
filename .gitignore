@@ -4,5 +4,5 @@ mods/*/herdr.d.ts
 mods/*/jsconfig.json
 # Results and attachments of test runs
 docs/tests/*.results.md
-docs/tests/*.files/
-docs/tests/*.shots/
+*.files/
+*.shots/

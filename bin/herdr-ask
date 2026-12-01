@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# herdr-ask: questions sheets for Pierre, shown in Herdr's Ask view.
+#   herdr-ask --spec      the sheet format (read it before writing a sheet)
+#   herdr-ask --check F   check a sheet without opening it
+#   herdr-ask F           check it, then open it beside your pane
+# Works with the bash that ships with macOS (3.2); needs jq and awk.
+set -uo pipefail
+
+spec() {
+  cat <<'EOF'
+HERDR QUESTIONS SHEETS
+
+When you need several answers or inputs from Pierre at once (decisions,
+preferences, files, screenshots, links), write a questions sheet and open it in
+Herdr's Ask view instead of asking in the chat:
+
+    herdr-ask <sheet.md>
+
+Run it from your own terminal (it needs $HC_TERMINAL_ID). The view opens beside
+your pane; Pierre answers, attaches files and sends. His answers arrive in your
+terminal as a message, the full answers are written to <sheet>.answers.md next
+to the sheet, and attached files are copied into <sheet>.files/. The view then
+closes. For one quick yes/no question, just ask in the chat.
+
+Where: in the project when the answers are worth keeping (e.g. docs/decisions/
+or next to the plan they feed), otherwise in a scratch folder.
+
+FORMAT (Markdown)
+
+    # Ask: <what these questions are about>      required, the first line
+
+    Intro (optional): why you ask, what you'll do with the answers.
+
+    ## <Question>                                 one per question, titles unique
+    Context for the question, in Markdown (optional).
+    Type: choice                                  text (default), choice, multi,
+                                                  file, image or link
+    Options:                                      for choice and multi only
+    - First option (recommended)
+    - Second option
+    Default: <prefilled text>                     optional, for text and link
+
+Answer types
+- text: a free-text box (prefilled with Default if given).
+- choice: pick one of Options. Mark at most one "(recommended)": it's
+  pre-selected.
+- multi: pick any of Options. Any number may be "(recommended)" (pre-selected).
+- file: attach one or more files (any kind).
+- image: attach images; "Latest screenshot" attaches his newest PrtSc capture.
+- link: a URL field (prefilled with Default if given) with an Open button.
+
+Every question, whatever its type, also has a notes box ("or another answer")
+and accepts attached files, so Pierre can always answer outside the options.
+
+Rules
+- Every "## " heading is a question. Titles must be unique: answers are matched
+  to questions by title. Number them in the title if you refer to them ("## 2.
+  Hosting"); otherwise they are counted by position.
+- choice and multi need an "Options:" line followed by at least 2 "- " items.
+- Give your recommendation when you have one: say why in the context and mark
+  the option "(recommended)". Pierre should be able to accept it in one click.
+- Ask only what you can't decide or find yourself; group related questions in
+  one sheet rather than opening several.
+- Don't put secrets in sheets.
+
+AFTER
+- Answers may be partial: unanswered questions come back as "(no answer)".
+- If Pierre clicks "Answer later", you get his reason instead: carry on with
+  what you can and don't open the sheet again until he asks.
+- To ask follow-ups, write a new sheet (or update this one and run herdr-ask
+  again).
+
+EXAMPLE
+
+    # Ask: sync design for Jaco
+
+    Three choices before I write the plan.
+
+    ## 1. Where should recordings sync?
+    Type: choice
+    Options:
+    - Our server (recommended)
+    - Peer-to-peer between devices
+    - No sync for now
+
+    ## 2. Which devices must work first?
+    Type: multi
+    Options:
+    - Honor 90 (recommended)
+    - Galaxy Z Flip 6 (recommended)
+    - The desktop app
+
+    ## 3. Example of the export you want
+    Attach a file you'd like the export to look like.
+    Type: file
+EOF
+}
+
+# check <file>: prints problems (one per line) and returns 1 if any.
+check() {
+  awk '
+    function fail(msg) { print "line " NR ": " msg; bad = 1 }
+    function close_q() {
+      if (steps == 0) return
+      if ((type == "choice" || type == "multi") && nopts < 2) { print "question \"" name "\": type " type " needs an \"Options:\" line with at least 2 \"- \" items"; bad = 1 }
+      if (type == "choice" && nrec > 1) { print "question \"" name "\": a single choice can have at most one (recommended) option"; bad = 1 }
+      if (type != "choice" && type != "multi" && nopts > 0) { print "question \"" name "\": Options given but the type is " type " (use Type: choice or multi)"; bad = 1 }
+    }
+    BEGIN { fence = ""; steps = 0; title = 0; seen_text = 0 }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (fence != "") { if (line ~ "^[ \t]*" fence) fence = ""; next }
+      if (match(line, /^[ \t]*(```+|~~~+)/)) {
+        f = substr(line, RSTART, RLENGTH); gsub(/[ \t]/, "", f); fence = f; fence_line = NR; inopts = 0; next
+      }
+      if (!seen_text && line ~ /[^ \t]/) {
+        seen_text = 1
+        if (line ~ /^# [^ \t]/) { title = 1; next }
+        fail("the first line must be the title: \"# Ask: <what these questions are about>\"")
+      }
+      if (line ~ /^##[ \t]*$/) { fail("a question heading without a title"); next }
+      if (line ~ /^## /) {
+        close_q()
+        name = substr(line, 4); gsub(/^[ \t]+|[ \t]+$/, "", name)
+        if (name in names) fail("two questions are titled \"" name "\"; titles must be unique")
+        names[name] = 1; steps++; type = "text"; nopts = 0; nrec = 0; inopts = 0
+        next
+      }
+      if (line ~ /^# / && title) fail("a second \"# \" title; questions use \"## \"")
+      if (steps == 0) next
+      if (tolower(line) ~ /^type:/) {
+        t = tolower(line); sub(/^type:[ \t]*/, "", t); sub(/[ \t].*$/, "", t)
+        if (t !~ /^(text|choice|multi|file|image|link)$/) fail("unknown type \"" t "\" (text, choice, multi, file, image or link)")
+        else type = t
+        next
+      }
+      if (tolower(line) ~ /^options:[ \t]*$/) { inopts = 1; next }
+      if (inopts) {
+        if (line ~ /^[ \t]*[-*][ \t]+[^ \t]/) { nopts++; if (tolower(line) ~ /\((recommended|default)\)[ \t]*$/) nrec++; next }
+        if (line ~ /^[ \t]*$/) next
+        inopts = 0
+      }
+    }
+    END {
+      close_q()
+      if (fence != "") { print "line " fence_line ": a code block is never closed"; bad = 1 }
+      if (!seen_text) { print "the sheet is empty"; bad = 1 }
+      else if (steps == 0) { print "no questions: each question starts with \"## <title>\""; bad = 1 }
+      exit bad
+    }' "$1"
+}
+
+case "${1:-}" in
+  --spec|-s) spec; exit 0 ;;
+  --check)
+    [ -f "${2:-}" ] || { echo "herdr-ask: no such file: ${2:-}" >&2; exit 1; }
+    if out=$(check "$2"); then echo "OK: $2"; exit 0; fi
+    printf 'herdr-ask: %s has problems (see herdr-ask --spec):\n%s\n' "$2" "$out" >&2; exit 1 ;;
+  ""|-h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+[ $# -eq 1 ] || { echo "usage: herdr-ask <sheet.md>   (herdr-ask --spec for the format)" >&2; exit 2; }
+[ -f "$1" ] || { echo "herdr-ask: no such file: $1" >&2; exit 1; }
+if ! out=$(check "$1"); then
+  printf 'herdr-ask: %s has problems, not opened (see herdr-ask --spec):\n%s\n' "$1" "$out" >&2; exit 1
+fi
+[ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-ask: not inside a Herdr terminal (\$HC_TERMINAL_ID is unset)" >&2; exit 1; }
+file="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
+
+pane=$(herdr-app ls | jq -r --arg t "$HC_TERMINAL_ID" \
+  '[.spaces[].tabs[].terminals[] | select(.terminal == $t) | .pane] | first // empty')
+[ -n "$pane" ] || { echo "herdr-ask: terminal $HC_TERMINAL_ID has no pane in Herdr" >&2; exit 1; }
+
+herdr-app do pane.split "$(jq -nc --arg p "$pane" --arg f "$file" --arg t "$HC_TERMINAL_ID" --arg c "$PWD" \
+  '{direction: "right", pane: $p, mod: "ask", props: {file: $f, terminal: $t, cwd: $c}}')" >/dev/null
+echo "Ask view opened beside $HC_TERMINAL_ID: $file"
+echo "Pierre's answers will arrive here as a message; full answers go to ${file%.md}.answers.md"

@@ -1,0 +1,124 @@
+# Chairing a council
+
+You are the chair. Members (helper agents) examine a question independently, then
+answer each other; you moderate and write the decision memo. Pierre decides. The
+script `herdr-council` handles the mechanics; you handle the content. Read this whole
+guide before starting. Design and evidence: docs/council/design.md and research.md in
+the herdr-setup repo (`herdr-council library` prints where the library lives).
+
+## The rules that matter most
+- **Round 1 is blind and is the core.** Most of a council's value comes from
+  independent positions. Never show a member another position before round 2.
+- **Stay neutral until the memo.** Don't state or hint at a leaning in briefs, questions
+  or notes. Ask questions; don't argue.
+- **Agreement is cheap.** Similar agents converge even when nobody asks them to. Treat
+  fast or unanimous agreement as a warning, not a result.
+- **Never drop a position silently.** Every round-1 stance is either carried into the
+  memo or set aside with a stated reason. Unresolved objections go in the minority report.
+- **Small and short.** 3–5 seats, 1–2 cross-examination rounds; stop when nothing new is
+  said or no stance moved. Pierre can ask for more.
+
+## 1. Brief
+`herdr-council new "<topic>"` creates `docs/council/<date>-<slug>/` in the current project
+with brief.md and seats.json templates. Fill brief.md:
+- **Question:** one question, answerable by a decision or verdict.
+- **Options:** label them A, B, C… when there are options (members start their stance with
+  the letter; it makes positions comparable and measurable). Include "defer / do nothing"
+  when realistic.
+- **Context:** what members need; point to files and links rather than pasting them.
+- **Constraints** and **Already decided (don't reopen)**.
+
+If information is missing that only Pierre has, ask him first with a questions sheet
+(`herdr-ask`, see `herdr-ask --spec`): several questions at once, your recommendations
+pre-selected, files and links welcome.
+
+## 2. Seats
+A seat = **method** (how it thinks, with obligations) + **lens** (what it looks through,
+and its inputs) + model + effort + program. `herdr-council library` lists them.
+- 3–5 seats. Most seats use the **analyst** method with **different lenses**.
+- **Different inputs beat different roles**: give each seat its own starting files in
+  `inputs` (the risk seat: deploy config and auth code; the user seat: screens and docs…).
+- Add **evidence** when the question turns on facts, **options** when the brief's options
+  look narrow. Keep **premortem** and **challenger** for later rounds (see 4).
+- Models: strong models for every member (a weaker model "for variety" drags the others
+  down). Default: opus, high effort, unless Pierre chose otherwise.
+- **A method or lens the library lacks?** Write it into the seat as `method_text` or
+  `lens_text` (same shape as the library files: what it does, obligations), and ask Pierre
+  whether to **keep** it in the library or use it **one-off**. Kept ones are saved as
+  `council/methods/<name>.md` or `council/lenses/<name>.md` in herdr-setup.
+
+seats.json:
+```json
+{ "fast": false, "max_rounds": 3,
+  "seats": [ { "id": "s1", "method": "analyst", "lens": "risk", "model": "opus",
+               "effort": "high", "program": "claude", "inputs": ["deploy/", "src/auth.rs"] } ] }
+```
+**Confirm the seats with Pierre before starting** (a questions sheet: which seats, models,
+any new method or lens to keep). Then check boost is off (`herdr-council start` refuses
+otherwise).
+
+## 3. Round 1
+`herdr-council start <dir>`, then `herdr-council wait <dir>` until it says complete
+(repeat it if it times out; it returns early if a member stopped without writing: read its
+screen with `hc read`, nudge it with `hc send`). Read every position.
+
+**Fast lane** (`"fast": true`, for small questions): skip to the memo after round 1.
+
+## 4. Cross-examination
+After each round, decide:
+- **Unanimous or nearly in round 1?** Add a challenger or pre-mortem pass before anything
+  else: write the method into a seat (`herdr-council round <dir> --only <seat>` with a
+  chair note asking that seat to apply the premortem/challenger method), or ask all seats
+  to do it.
+- **Find the cruxes**: the 1–3 points where positions really differ and that would change
+  the decision. Write `r<N+1>/chair.md` before starting the round:
+  ```markdown
+  ## all
+  The cruxes: … Answer the other positions on these first.
+  ## s2
+  Position C claims (C:C3) that … You haven't addressed it: do you accept it?
+  ```
+  Use the **labels of the coming round** in your questions only after starting it
+  (`herdr-council status` shows them); before that, refer to claims by content.
+  Simplest: address cruxes by content in `## all`, and use seat ids only as section names.
+- `herdr-council round <dir>` (or `--only s1,s3` to ask some seats), then `wait`.
+- **Stop** when: no stance moved and nothing new was said in the last round, the cruxes are
+  answered, or max_rounds is reached. Don't run rounds just to reach agreement: lasting
+  disagreement is a result.
+
+Pierre may queue notes (`herdr-council note`) at any time; the script adds them to the next
+round's packets as "Pierre adds". Take them into account in your questions too.
+
+## 5. Memo
+Run `herdr-council measure <dir>`, then write `memo.md` from the **whole debate**, not just
+the last round:
+```markdown
+# Council memo: <topic>
+**Recommendation:** <one line> (confidence: low / medium / high)
+
+## Why
+## Where the council agreed
+## Disagreements and minority report
+<every unresolved objection, who held it (by seat), and why it wasn't adopted>
+## Positions set aside
+<every round-1 stance not carried into the recommendation, with the stated reason>
+## Decisions for Pierre
+<objections to the premise itself, and choices the council can't make>
+## What would change this
+## Next steps
+## Record
+Seats, rounds, round-1 majority vs final, link to measures.md.
+```
+Mark assigned objections (premortem, challenger) as assigned. Then open it for Pierre:
+`herdr-plan <dir>/memo.md`.
+
+## 6. After Pierre answers
+- **Approved:** close the members (`herdr-council close <dir>`), start the audit
+  (`herdr-council audit <dir>`; it runs on a different model from yours by default), and
+  when it reports, log the council (`herdr-council log <dir>`).
+- **Sent back** with a reason or angle: write it into `r<N+1>/chair.md` (`## all`), run 1–2
+  more rounds, revise the memo, open it again.
+- You may send it back yourself before Pierre sees it, but write why in the memo's Record;
+  the auditor checks it.
+- When the auditor proposes library changes, open them for Pierre in the Plan view; apply
+  only what he approves, in the herdr-setup repo.
