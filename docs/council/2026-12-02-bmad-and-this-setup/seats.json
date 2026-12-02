@@ -1,0 +1,14 @@
+{
+  "fast": false,
+  "max_rounds": 3,
+  "seats": [
+    { "id": "s1", "method": "analyst",  "lens": "pragmatist", "model": "opus",  "effort": "high", "program": "claude",
+      "inputs": ["README.md", "claude/herdr.md", "bin/"] },
+    { "id": "s2", "method": "analyst",  "lens": "longterm",   "model": "fable", "effort": "high", "program": "claude",
+      "inputs": ["docs/council/design.md", "council/", "https://github.com/bmad-code-org/BMAD-METHOD/blob/main/CHANGELOG.md"] },
+    { "id": "s3", "method": "analyst",  "lens": "user",       "model": "opus",  "effort": "high", "program": "claude",
+      "inputs": ["mods/plan/main.js", "mods/test/main.js", "bin/herdr-test", "https://github.com/bmad-code-org/BMAD-METHOD/blob/main/docs/reference/skills-and-agents.md"] },
+    { "id": "s4", "method": "evidence", "model": "opus",  "effort": "high", "program": "claude",
+      "inputs": ["docs/council/research.md", "https://github.com/bmad-code-org/BMAD-METHOD"] }
+  ]
+}

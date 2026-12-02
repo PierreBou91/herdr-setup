@@ -10,7 +10,7 @@ lenses, member.md, chair.md). state.json maps the anonymous labels per round.
 
 ## Score each item 0–2 (0 = failed, 1 = partly, 2 = good), with a one-line reason and a citation
 1. **Independence:** were round-1 positions genuinely different in reasoning, not just wording?
-2. **Engagement:** do later positions answer specific claims of others (A:C2), or talk past them?
+2. **Engagement:** do later positions answer specific claims of others (Z:C2), or talk past them?
 3. **Evidence:** are claims backed by files, links, measurements? Did anyone check claims?
 4. **Method adherence:** did each seat meet its method's obligations (counts, structure)?
 5. **Lens adherence:** did each seat look through its lens, or drift to generic views?

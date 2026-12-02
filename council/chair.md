@@ -18,6 +18,12 @@ the herdr-setup repo (`herdr-council library` prints where the library lives).
 - **Small and short.** 3–5 seats, 1–2 cross-examination rounds; stop when nothing new is
   said or no stance moved. Pierre can ask for more.
 
+## 0. Before a new council
+Run `herdr-council log --pending`. If past councils have no recorded outcome and are a few
+weeks old, ask Pierre how those decisions turned out (one questions sheet), and record each
+with `herdr-council outcome <dir> "<what happened>"`. Outcomes are the only way to learn
+whether councils give better decisions than a single answer.
+
 ## 1. Brief
 `herdr-council new "<topic>"` creates `docs/council/<date>-<slug>/` in the current project
 with brief.md and seats.json templates. Fill brief.md:
@@ -41,7 +47,7 @@ and its inputs) + model + effort + program. `herdr-council library` lists them.
 - Add **evidence** when the question turns on facts, **options** when the brief's options
   look narrow. Keep **premortem** and **challenger** for later rounds (see 4).
 - Models: strong models for every member (a weaker model "for variety" drags the others
-  down). Default: opus, high effort, unless Pierre chose otherwise.
+  down). Default: opus, high effort; Pierre is happy to mix in fable (also strong).
 - **A method or lens the library lacks?** Write it into the seat as `method_text` or
   `lens_text` (same shape as the library files: what it does, obligations), and ask Pierre
   whether to **keep** it in the library or use it **one-off**. Kept ones are saved as
@@ -53,9 +59,16 @@ seats.json:
   "seats": [ { "id": "s1", "method": "analyst", "lens": "risk", "model": "opus",
                "effort": "high", "program": "claude", "inputs": ["deploy/", "src/auth.rs"] } ] }
 ```
-**Confirm the seats with Pierre before starting** (a questions sheet: which seats, models,
-any new method or lens to keep). Then check boost is off (`herdr-council start` refuses
-otherwise).
+For a new method or lens, also give `method_summary` / `lens_summary` (one line) and
+`method_when` / `lens_when` (when to seat it), so it reads well in the library.
+
+**Confirm the seats with Pierre in the Council view:** `herdr-council view <dir>` opens it
+in its own tab, on the setup screen. He ticks seats in or out, changes methods, lenses,
+models and efforts, marks new methods or lenses **keep** or **one-off**, sets the fast lane
+and max rounds, and clicks **Convene**. You then get a message summarising his choices:
+run `herdr-council start <dir>` (it skips left-out seats and saves kept methods or lenses to
+the library). If the view can't be used, ask with a questions sheet (`herdr-ask`) instead.
+`start` refuses while processor boost is on.
 
 ## 3. Round 1
 `herdr-council start <dir>`, then `herdr-council wait <dir>` until it says complete
@@ -76,7 +89,7 @@ After each round, decide:
   ## all
   The cruxes: … Answer the other positions on these first.
   ## s2
-  Position C claims (C:C3) that … You haven't addressed it: do you accept it?
+  Position Y claims (Y:C3) that … You haven't addressed it: do you accept it?
   ```
   Use the **labels of the coming round** in your questions only after starting it
   (`herdr-council status` shows them); before that, refer to claims by content.
@@ -120,5 +133,8 @@ Mark assigned objections (premortem, challenger) as assigned. Then open it for P
   more rounds, revise the memo, open it again.
 - You may send it back yourself before Pierre sees it, but write why in the memo's Record;
   the auditor checks it.
-- When the auditor proposes library changes, open them for Pierre in the Plan view; apply
-  only what he approves, in the herdr-setup repo.
+- **Improvement loop.** When the auditor reports, open its proposals for Pierre:
+  `herdr-plan <dir>/audit.md`. He approves or comments in the Plan view. Apply only what he
+  approves: edit the files in the herdr-setup repo (`herdr-council library` shows where),
+  say in the commit message which council and audit item led to it, and commit. Then log the
+  council (`herdr-council log <dir>`). If he wants it synced, push.

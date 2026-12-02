@@ -1,0 +1,51 @@
+{
+  "topic": "BMAD and this setup",
+  "chair": "t1",
+  "project": "/home/pierre/Perso/herdr",
+  "created": 1796166948,
+  "round": 2,
+  "phase": "closed",
+  "members": {
+    "s1": {
+      "terminal": "t3y"
+    },
+    "s2": {
+      "terminal": "t3z"
+    },
+    "s3": {
+      "terminal": "t40"
+    },
+    "s4": {
+      "terminal": "t41"
+    }
+  },
+  "labels": {
+    "2": {
+      "s4": "A",
+      "s1": "B",
+      "s2": "C",
+      "s3": "D"
+    }
+  },
+  "rounds": {
+    "1": {
+      "started": 1796167000,
+      "done": 1796167213
+    },
+    "2": {
+      "started": 1796167243,
+      "seats": [
+        "s4",
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "done": 1796167434
+    }
+  },
+  "closed": 1796167612,
+  "auditor": "t42",
+  "auditors": {
+    "audit-fable.md": "t43"
+  }
+}

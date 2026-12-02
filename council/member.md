@@ -27,7 +27,7 @@ confidence: <0.0 to 1.0: how likely you think your stance is right>
 - [C1] <a claim that supports or qualifies your stance> (evidence: <file:line, link, measurement, or "reasoning">)
 - [C2] ...
 ## On the other positions          (round 2 and later)
-- On A:C2 — agree / disagree / partly, because ...
+- On Z:C2 — agree / disagree / partly, because ...
 ## Changes                         (round 2 and later)
 - kept: <what you kept> — or —
 - changed: <what changed> because <the specific argument, e.g. B:C3>
@@ -35,7 +35,7 @@ confidence: <0.0 to 1.0: how likely you think your stance is right>
 - <the evidence or argument that would make you switch>
 ```
 Number your claims C1, C2... and keep their numbers across rounds when they stay the
-same. Refer to others' claims as A:C2 (position A, claim 2).
+same. Refer to others' claims as Z:C2 (position Z, claim 2).
 
 ## Rules that keep the council honest
 - **Change your position only for an argument or evidence**, and name it. How many

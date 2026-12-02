@@ -1,0 +1,175 @@
+{
+  "rounds": 2,
+  "positions": [
+    {
+      "round": 1,
+      "seat": "s1",
+      "stance": "D, with a different trigger: build nothing from BMAD now; run one ticket-tree trial in a real project using only the existing tools, and add to herdr-setup only what that trial shows is needed. Reject C outright.",
+      "key": "d",
+      "confidence": 0.65,
+      "claims": 5,
+      "cited_claims": 0,
+      "kept": 0,
+      "changed": 0,
+      "changed_with_cause": 0,
+      "agreement_phrases": 0,
+      "words": 827,
+      "novelty": 1.00
+    },
+    {
+      "round": 1,
+      "seat": "s2",
+      "stance": "B+D, never C: now, add only text-only critique methods (fresh-reader review of a plan or diff, run through the council fast lane); defer the ticket tree until one real big build pilots a minimal native format in one project; do not install BMAD.",
+      "key": "b",
+      "confidence": 0.7,
+      "claims": 9,
+      "cited_claims": 0,
+      "kept": 0,
+      "changed": 0,
+      "changed_with_cause": 0,
+      "agreement_phrases": 0,
+      "words": 1325,
+      "novelty": 1.00
+    },
+    {
+      "round": 1,
+      "seat": "s3",
+      "stance": "B (narrow) + D for the rest. Take one BMAD practice now: self-contained story specs for multi-helper builds, written as instructions and a format (no new tool), approved once in the Plan view, with each story's acceptance criteria becoming the Test sheet's \"Expected:\" lines. Leave further critique methods until councils have run. Not C.",
+      "key": "b",
+      "confidence": 0.65,
+      "claims": 7,
+      "cited_claims": 0,
+      "kept": 0,
+      "changed": 0,
+      "changed_with_cause": 0,
+      "agreement_phrases": 0,
+      "words": 894,
+      "novelty": 1.00
+    },
+    {
+      "round": 1,
+      "seat": "s4",
+      "stance": "B narrowly now (BMAD's fresh-reader review lenses as a herdr-native review step feeding the Plan view) + D for the ticket tree (re-implement a small subset only after a real multi-session build needs it); not C, which as written conflicts with the already-decided \"Herdr helpers, not built-in subagents\" rule",
+      "key": "b",
+      "confidence": 0.65,
+      "claims": 6,
+      "cited_claims": 0,
+      "kept": 0,
+      "changed": 0,
+      "changed_with_cause": 0,
+      "agreement_phrases": 0,
+      "words": 1385,
+      "novelty": 1.00
+    },
+    {
+      "round": 2,
+      "seat": "s1",
+      "stance": "B narrow + D, never C. Now: one text-only \"artifact review\" method in council/methods/ and a short paragraph in chair.md, used through the existing fast lane when Pierre asks; no separate review pipeline. Story specs: if builds that span several helpers or sessions are common, adopt a single-file story format now, behind a guide pointer; if they're rare, nothing until the first one, which serves as the trial.",
+      "key": "b",
+      "confidence": 0.7,
+      "claims": 5,
+      "cited_claims": 16,
+      "kept": 1,
+      "changed": 3,
+      "changed_with_cause": 3,
+      "agreement_phrases": 1,
+      "words": 1311,
+      "novelty": 0.87
+    },
+    {
+      "round": 2,
+      "seat": "s2",
+      "stance": "B+D, C only as a fallback trial: build nothing new now; try the existing council fast lane on one real plan and try story specs on one real build with the existing tools; codify afterwards (story specs straight away if Pierre says multi-helper builds are common); herdr-setup never depends on BMAD, but an unmodified one-project BMAD trial is no longer ruled out.",
+      "key": "b",
+      "confidence": 0.7,
+      "claims": 9,
+      "cited_claims": 18,
+      "kept": 1,
+      "changed": 5,
+      "changed_with_cause": 3,
+      "agreement_phrases": 0,
+      "words": 2636,
+      "novelty": 0.88
+    },
+    {
+      "round": 2,
+      "seat": "s3",
+      "stance": "B+D, not C. Now, on request only: independent plan reviewers whose located findings arrive as pre-seeded comments in the Plan view Pierre already uses (not as a council memo). Story specs depend on his answer: if multi-helper builds are common, a minimal format behind a guide command; if they are rare or unknown, the zero-file trial first. Never install BMAD.",
+      "key": "b",
+      "confidence": 0.6,
+      "claims": 8,
+      "cited_claims": 13,
+      "kept": 1,
+      "changed": 3,
+      "changed_with_cause": 3,
+      "agreement_phrases": 0,
+      "words": 1241,
+      "novelty": 0.89
+    },
+    {
+      "round": 2,
+      "seat": "s4",
+      "stance": "B narrow, now, built inside the council (1–2 artifact-review methods plus a fast-lane recipe for plans and diffs; no separate review tool) + story specs decided by one fact Pierre holds (common multi-helper builds: adopt a one-file format now; rare: trial first, as in D); never C",
+      "key": "b",
+      "confidence": 0.7,
+      "claims": 6,
+      "cited_claims": 17,
+      "kept": 1,
+      "changed": 1,
+      "changed_with_cause": 1,
+      "agreement_phrases": 0,
+      "words": 1380,
+      "novelty": 0.82
+    }
+  ],
+  "by_round": [
+    {
+      "round": 1,
+      "stances": {
+        "s1": "d",
+        "s2": "b",
+        "s3": "b",
+        "s4": "b"
+      },
+      "distinct_stances": 2,
+      "unanimous": false,
+      "mean_confidence": 0.6625,
+      "mean_novelty": 1,
+      "stance_changes": 0
+    },
+    {
+      "round": 2,
+      "stances": {
+        "s1": "b",
+        "s2": "b",
+        "s3": "b",
+        "s4": "b"
+      },
+      "distinct_stances": 1,
+      "unanimous": true,
+      "mean_confidence": 0.675,
+      "mean_novelty": 0.865,
+      "stance_changes": 0
+    }
+  ],
+  "round1_majority": "b",
+  "final_stances": {
+    "s1": "b",
+    "s2": "b",
+    "s3": "b",
+    "s4": "b"
+  },
+  "collapse_round": 2,
+  "stance_changes": [
+    {
+      "seat": "s1",
+      "round": 2,
+      "from": "d",
+      "to": "b",
+      "with_cause": true
+    }
+  ],
+  "stated_without_change": [],
+  "round1_positions_missing_from_memo": [],
+  "final_matches_round1_majority": true
+}

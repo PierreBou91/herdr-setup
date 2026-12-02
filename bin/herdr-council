@@ -12,10 +12,12 @@
 #   herdr-council round <dir> [--only s1,s2] next round: anonymised packets (+ rN/chair.md, notes)
 #   herdr-council note <dir> [--to <seat>] <text>   queue a note from Pierre for the next round
 #   herdr-council status <dir> [--json]  seats, members, rounds, labels, pending notes
+#   herdr-council view <dir> [--focus]   open the Council view in a new tab (start does it too)
 #   herdr-council measure <dir>          computed debate measures -> measures.json, measures.md
 #   herdr-council close <dir>            stop the members (keeps all files)
-#   herdr-council audit <dir> [--model M] [--effort E]   start the auditor; it writes audit.md
+#   herdr-council audit <dir> [--model M] [--effort E] [--out F]   start an auditor; it writes audit.md (or F)
 #   herdr-council log <dir>              add the council to the log in herdr-setup
+#   herdr-council log --pending          logged councils whose outcome isn't recorded yet
 #   herdr-council outcome <dir> <text>   record later how the decision turned out
 #
 # Folder: brief.md, seats.json, state.json, r<N>/packet-<seat>.md, r<N>/<seat>.md,
@@ -141,6 +143,30 @@ mark_delivered() {   # mark_delivered <dir> <seat>...
     < "$d/notes.jsonl" > "$d/notes.jsonl.tmp" && mv "$d/notes.jsonl.tmp" "$d/notes.jsonl"
 }
 
+# Seats with a new method or lens (method_text / lens_text) marked "keep": add it
+# to the library, so later councils can use it by name.
+save_new_parts() {
+  local dir=$1 i n seat kind name text f
+  n=$(jq '.seats | length' "$dir/seats.json")
+  for i in $(seq 0 $((n - 1))); do
+    seat=$(jq -c ".seats[$i]" "$dir/seats.json")
+    [ "$(jq -r '(.keep // false) and (.off != true)' <<<"$seat")" = true ] || continue
+    for kind in method lens; do
+      text=$(jq -r ".${kind}_text // empty" <<<"$seat"); name=$(jq -r ".$kind // empty" <<<"$seat")
+      [ -n "$text" ] && [ -n "$name" ] || continue
+      f="$lib/$( [ $kind = method ] && echo methods || echo lenses )/$name.md"
+      [ -e "$f" ] && { echo "Library already has a $kind named $name; kept the existing file."; continue; }
+      {
+        echo "---"; echo "name: $name"; echo "kind: $kind"
+        echo "summary: $(jq -r ".${kind}_summary // \"(added from council $(basename "$dir"))\"" <<<"$seat")"
+        w=$(jq -r ".${kind}_when // empty" <<<"$seat"); [ -n "$w" ] && echo "when: $w"
+        echo "---"; echo; printf '%s\n' "$text"
+      } > "$f"
+      echo "Added $kind '$name' to the library: $f (commit it in herdr-setup to sync)."
+    done
+  done
+}
+
 boost_check() {
   local b=/sys/devices/system/cpu/cpufreq/boost
   if [ -r "$b" ] && [ "$(cat "$b")" = 1 ]; then
@@ -157,12 +183,13 @@ cmd_start() {
   local project slug n i seat id model effort program pkt out t argv=()
   project=$(state_get "$dir" .project)
   slug=$(basename "$dir" | sed -E 's/^[0-9-]+//' | cut -c1-20)
-  n=$(jq '.seats | length' "$dir/seats.json")
-  [ "$n" -ge 1 ] || die "seats.json has no seats"
+  n=$(jq '[.seats[] | select(.off != true)] | length' "$dir/seats.json")
+  [ "$n" -ge 1 ] || die "seats.json has no seats (or all are left out)"
+  save_new_parts "$dir"
   mkdir -p "$dir/r1"
   state_set "$dir" --arg c "$HC_TERMINAL_ID" '.chair = $c'
   for i in $(seq 0 $((n - 1))); do
-    seat=$(jq -c ".seats[$i]" "$dir/seats.json")
+    seat=$(jq -c "[.seats[] | select(.off != true)][$i]" "$dir/seats.json")
     id=$(jq -r .id <<<"$seat"); model=$(jq -r '.model // "opus"' <<<"$seat")
     effort=$(jq -r '.effort // "high"' <<<"$seat"); program=$(jq -r '.program // "claude"' <<<"$seat")
     pkt="$dir/r1/packet-$id.md"; out="$dir/r1/$id.md"
@@ -185,7 +212,7 @@ cmd_start() {
     } > "$pkt"
     argv=()
     while IFS= read -r a; do argv+=("$a"); done < <(launch_argv "$program" "$model" "$effort" "$dir")
-    t=$(hc run --bg --name "c-$slug-$id" --cwd "$project" "${argv[@]}" \
+    t=$(hc run --bg --name "$(printf 'c-%s-%s' "$slug" "$id" | cut -c1-32)" --cwd "$project" "${argv[@]}" \
         "You are a member of a council. Read $pkt and follow it exactly." 2>&1 | jq -r '.address // empty')
     [ -n "$t" ] || die "couldn't start seat $id"
     state_set "$dir" --arg s "$id" --arg t "$t" '.members[$s] = {terminal: $t}'
@@ -193,6 +220,7 @@ cmd_start() {
     echo "$id: started as $t ($program $model, $effort)"
   done
   state_set "$dir" --argjson at "$(now)" '.round = 1 | .phase = "debate" | .rounds["1"] = {started: $at}'
+  cmd_view "$dir"
   echo "Round 1 started. Next: herdr-council wait $dir"
 }
 
@@ -221,7 +249,11 @@ cmd_wait() {
       for id in $(state_get "$dir" ".rounds[\"$r\"].seats // (.members | keys) | .[]"); do
         seat=$(jq -c --arg s "$id" '.seats[] | select(.id == $s)' "$dir/seats.json")
         for w in $(jq -r '[.lens, .method] | map(select(. != null and . != "analyst")) | .[]' <<<"$seat"); do
-          grep -qiw -- "$w" "$dir/r$r/$id.md" && echo "Warning: $id's position names its ${w} lens/method; the others will see it. Ask $id to rewrite those lines (hc send) before the next round."
+          # Ordinary words (risk, user, evidence, options...) count only in role phrases.
+          case "$w" in risk|user|evidence|options|longterm)
+            pat="(as (the|an?) |my |the )$w (lens|method|seat|checker|view)|\b$w (lens|method|seat|checker)\b" ;;
+          *) pat="\b$w\b" ;; esac
+          grep -qiE -- "$pat" "$dir/r$r/$id.md" && echo "Warning: $id's position names its ${w} lens/method; the others will see it. Ask $id to rewrite those lines (hc send) before the next round."
         done
       done
       return 0
@@ -251,7 +283,9 @@ cmd_round() {
   mkdir -p "$dir/r$r"
   # Shuffled anonymous labels for this round: the latest position of every seat.
   ids=$(state_get "$dir" '.members | keys | .[]' | awk 'BEGIN{srand()} {print rand() "\t" $0}' | sort | cut -f2)
-  letters="A B C D E F G H I J K L"; i=1; labels="{}"
+  # Position labels come from the end of the alphabet so they can't be confused
+  # with the brief's options (A, B, C...).
+  letters="Z Y X W V U T S R Q P N"; i=1; labels="{}"
   for id in $ids; do
     lab=$(echo "$letters" | cut -d' ' -f$i); i=$((i + 1))
     labels=$(jq -c --arg s "$id" --arg l "$lab" '. + {($s): $l}' <<<"$labels")
@@ -266,7 +300,7 @@ cmd_round() {
       echo
       echo "The other members' latest positions follow, anonymised and in random order."
       echo "Answer them as your method asks, then write your round-$r position in the usual"
-      echo "format, including \"On the other positions\" (cite claims as A:C2) and \"Changes\""
+      echo "format, including \"On the other positions\" (cite claims as Z:C2) and \"Changes\""
       echo "(kept / changed, and because of which argument). Change only for an argument or evidence."
       for k in $ids; do
         [ "$k" = "$id" ] && continue
@@ -328,6 +362,18 @@ cmd_status() {
     "Pending notes: \([.notes[] | select((.delivered // []) | length == 0)] | length)"' <<<"$json"
 }
 
+cmd_view() {
+  local dir; dir=$(need_dir "${1:-}") || exit 1
+  local focus=false; [ "${2:-}" = "--focus" ] && focus=true
+  local topic; topic=$(state_get "$dir" .topic)
+  if herdr-app ls 2>/dev/null | jq -e --arg n "Council · $(printf '%s' "$topic" | cut -c1-40)" '[.spaces[].tabs[].name] | index($n)' >/dev/null; then
+    echo "The Council view is already open: tab \"Council · $topic\""; return 0
+  fi
+  herdr-app do tab.new "$(jq -nc --arg n "Council · $(printf '%s' "$topic" | cut -c1-40)" --arg d "$dir" --argjson f "$focus" \
+    '{name: $n, mod: "council", props: {dir: $d}, focus: $f}')" >/dev/null \
+    && echo "Council view opened in a new tab: Council · $topic" || echo "Couldn't open the Council view (open it with: herdr-council view $dir)"
+}
+
 cmd_close() {
   local dir; dir=$(need_dir "${1:-}") || exit 1
   local id t
@@ -349,10 +395,10 @@ cmd_measure() {
     st=$(front_get "$dir/$f" stance); cf=$(front_get "$dir/$f" confidence)
     key=$(printf '%s' "$st" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[^a-z0-9]*//; s/[^a-z0-9].*$//')
     nclaims=$(grep -cE '^\s*-\s*\[C[0-9]+\]' "$dir/$f" || true)
-    refs=$(grep -oE '\b[A-L]:C[0-9]+' "$dir/$f" | sort -u | wc -l | tr -d ' ')
+    refs=$(grep -oE '\b[A-Z]:C[0-9]+' "$dir/$f" | sort -u | wc -l | tr -d ' ')
     kept=$(grep -ciE '^\s*-\s*kept\b' "$dir/$f" || true)
     changed=$(grep -ciE '^\s*-\s*changed\b' "$dir/$f" || true)
-    because=$(grep -iE '^\s*-\s*changed\b' "$dir/$f" | grep -ciE 'because.*[A-L]:C[0-9]+' || true)
+    because=$(grep -iE '^\s*-\s*changed\b' "$dir/$f" | grep -ciE 'because.*[A-Z]:C[0-9]+' || true)
     agree=$(grep -ciE '\b(i agree|agree with|good point|great point|fair point)\b' "$dir/$f" || true)
     words=$(body "$dir/$f" | wc -w | tr -d ' ')
     rows=$(jq -c --argjson r "$r" --arg id "$id" --arg st "$st" --arg key "$key" --arg cf "$cf" \
@@ -434,20 +480,20 @@ cmd_measure() {
 
 cmd_audit() {
   local dir; dir=$(need_dir "${1:-}") || exit 1; shift
-  local model=sonnet effort=high
-  while [ $# -gt 0 ]; do case "$1" in --model) model=$2; shift 2;; --effort) effort=$2; shift 2;; *) shift;; esac; done
+  local model=sonnet effort=high out=audit.md
+  while [ $# -gt 0 ]; do case "$1" in --model) model=$2; shift 2;; --effort) effort=$2; shift 2;; --out) out=$2; shift 2;; *) shift;; esac; done
   [ -f "$dir/memo.md" ] || die "write memo.md before the audit"
   [ -n "${HC_TERMINAL_ID:-}" ] || die "run it from the chair's terminal"
   cmd_measure "$dir" >/dev/null
   local project slug argv=() a t
   project=$(state_get "$dir" .project); slug=$(basename "$dir" | sed -E 's/^[0-9-]+//' | cut -c1-20)
   while IFS= read -r a; do argv+=("$a"); done < <(launch_argv claude "$model" "$effort" "$dir" "Bash(hc send:*)")
-  t=$(hc run --bg --name "c-$slug-audit" --cwd "$project" "${argv[@]}" \
-    "You are the auditor of a finished council. Read $lib/auditor.md and follow it. The council folder is $dir (brief.md, seats.json, state.json with the anonymous labels, r*/ positions and packets, memo.md, measures.md). The library is $lib. Write $dir/audit.md, then report with: hc send $HC_TERMINAL_ID 'audit done: $dir/audit.md'." \
+  t=$(hc run --bg --name "$(printf 'c-%s-audit-%s' "$(printf '%s' "$slug" | cut -c1-12)" "$model" | cut -c1-32)" --cwd "$project" "${argv[@]}" \
+    "You are the auditor of a finished council. Read $lib/auditor.md and follow it. The council folder is $dir (brief.md, seats.json, state.json with the anonymous labels, r*/ positions and packets, memo.md, measures.md). The library is $lib. Write $dir/$out (instead of audit.md), then report with: hc send $HC_TERMINAL_ID 'audit done: $dir/$out'." \
     2>&1 | jq -r '.address // empty')
   [ -n "$t" ] || die "couldn't start the auditor"
-  state_set "$dir" --arg t "$t" '.auditor = $t'
-  echo "Auditor started as $t ($model, $effort). It reports here when audit.md is written."
+  state_set "$dir" --arg t "$t" --arg o "$out" '.auditors[$o] = $t'
+  echo "Auditor started as $t ($model, $effort). It reports here when $out is written."
 }
 
 cmd_log() {
@@ -467,6 +513,12 @@ cmd_log() {
     echo "- Outcome: (not recorded yet)"
   } >> "$logf"
   echo "Logged in $logf (commit it in herdr-setup to sync)."
+}
+
+cmd_pending() {   # councils in the log with no outcome yet
+  local logf="$lib/log.md"
+  [ -f "$logf" ] || { echo "No councils logged yet."; return 0; }
+  awk '/^## / { name = substr($0, 4) } /^- Outcome: \(not recorded yet\)/ { print "- " name }' "$logf"
 }
 
 cmd_outcome() {
@@ -490,10 +542,11 @@ case "${1:-}" in
   round) shift; cmd_round "$@" ;;
   note) shift; cmd_note "$@" ;;
   status) shift; cmd_status "$@" ;;
+  view) shift; cmd_view "$@" ;;
   measure) shift; cmd_measure "$@" ;;
   close) shift; cmd_close "$@" ;;
   audit) shift; cmd_audit "$@" ;;
-  log) shift; cmd_log "$@" ;;
+  log) shift; if [ "${1:-}" = "--pending" ]; then cmd_pending; else cmd_log "$@"; fi ;;
   outcome) shift; cmd_outcome "$@" ;;
   *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
