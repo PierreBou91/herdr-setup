@@ -49,9 +49,10 @@ say "Herdr setup from $repo"
 for tool in jq; do
   command -v "$tool" >/dev/null 2>&1 || { say "Missing: $tool (macOS: brew install $tool; Ubuntu: sudo apt install $tool)"; exit 1; }
 done
-for tool in herdr-app hc claude; do
+for tool in hc claude; do
   command -v "$tool" >/dev/null 2>&1 || say "Note: $tool isn't on PATH yet; install it before using the setup."
 done
+command -v herdr-app >/dev/null 2>&1 || say "Note: no herdr-app here (a server?): the Plan, Ask, Test and Council views won't open on this machine; the commands, helpers and hooks still work."
 
 say "Commands"
 for f in "$repo"/bin/*; do link "$f" "$HOME/.local/bin/$(basename -- "$f")"; done

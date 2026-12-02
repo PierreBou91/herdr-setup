@@ -164,6 +164,7 @@ fi
 [ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-test: not inside a Herdr terminal (\$HC_TERMINAL_ID is unset)" >&2; exit 1; }
 file="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"
 
+command -v herdr-app >/dev/null 2>&1 || { echo "herdr-test: the Test view opens only on a machine running the Herdr app (no herdr-app here). Show it in the chat instead." >&2; exit 3; }
 pane=$(herdr-app ls | jq -r --arg t "$HC_TERMINAL_ID" \
   '[.spaces[].tabs[].terminals[] | select(.terminal == $t) | .pane] | first // empty')
 [ -n "$pane" ] || { echo "herdr-test: terminal $HC_TERMINAL_ID has no pane in Herdr" >&2; exit 1; }

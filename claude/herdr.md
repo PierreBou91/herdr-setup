@@ -1,8 +1,10 @@
 # Herdr (only when $HC_TERMINAL_ID is set)
 This session runs inside Herdr; `$HC_TERMINAL_ID` is your terminal's address.
 - Before delegating, running anything slow, or changing what's on screen, read `hc --skill` (helpers, waiting, background jobs) and `herdr-app --skill` (spaces, tabs, panes).
+- The Plan, Ask, Test and Council views below open only on a machine running the Herdr app (`command -v herdr-app`). Without it (e.g. on a server), show plans and ask questions in the chat instead.
 - Run slow things (builds, test suites, deploys, CI watches) in an hc terminal (`hc run --bg --name …`, then `hc wait`) instead of blocking your own shell.
 - For parallel or side work, start named helper agents with `hc run --bg --name <x> --cwd <repo> claude "<narrow task>; report with hc send $HC_TERMINAL_ID"`, then `hc wait --children`. Clean up helpers you started.
+- A helper on another machine (`hc run --on <machine>`, see `hc machine ls`) must report to your full address, `$(hostname)/$HC_TERMINAL_ID` (e.g. `hc send desktop/t1`): a bare `t1` there means a terminal on that machine.
 - Prefer these Herdr helper agents to Claude Code's built-in subagents (the Agent/Task tool), including for research: Pierre can see, peek at and steer Herdr helpers, but built-in subagents are invisible to him. Keep built-in subagents for quick read-only lookups that take a minute or two.
 - Only create spaces or tabs when asked, always with explicit names. Use `--focus false` for work Pierre will look at later.
 - To customise the Herdr app itself, read `~/.config/herdr-app/AGENTS.md` first.
