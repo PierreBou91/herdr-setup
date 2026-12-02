@@ -74,3 +74,6 @@ itself and disclosed its own model overlap with a seat. Both scored 17/20.
 **Edit `bin/herdr-council`:** default auditor model `fable` (still overridable with `--model`), and
 **`council/chair.md` §6:** "For important councils, run a second audit on another model
 (`--model sonnet --out audit-sonnet.md`) and compare."
+
+## Decision (2026-12-02)
+Not applied. Pierre: the council was a proof of concept that worked; no review of these proposals.
