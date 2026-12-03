@@ -148,7 +148,9 @@ Mark assigned objections (premortem, challenger) as assigned. Then open it for P
 - You may send it back yourself before Pierre sees it, but write why in the memo's Record;
   the auditor checks it.
 - **Improvement loop.** When the auditor reports, open its proposals for Pierre:
-  `herdr-plan <dir>/audit.md`. He approves or comments in the Plan view. Apply only what he
-  approves: edit the files in the herdr-setup repo (`herdr-council library` shows where),
-  say in the commit message which council and audit item led to it, and commit. Then log the
-  council (`herdr-council log <dir>`). If he wants it synced, push.
+  `herdr-plan <dir>/audit.md`. He approves or comments in the Plan view. Don't edit the
+  library yourself: hand what he approved, with his comments, to the Herdr agent (the one
+  working in the herdr-setup repo): `herdr-council improve <dir> "<proposals approved, his
+  comments>"`. It finds that agent, or starts a helper there if none is running; it applies
+  the changes, commits and reports back to you. If he approved nothing, skip this. Then log
+  the council (`herdr-council log <dir>`; the log is private to this machine).

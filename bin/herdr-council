@@ -16,7 +16,8 @@
 #   herdr-council measure <dir>          computed debate measures -> measures.json, measures.md
 #   herdr-council close <dir>            stop the members (keeps all files)
 #   herdr-council audit <dir> [--model M] [--effort E] [--out F]   start an auditor; it writes audit.md (or F)
-#   herdr-council log <dir>              add the council to the log in herdr-setup
+#   herdr-council improve <dir> <what Pierre approved>   hand approved audit proposals to the Herdr agent
+#   herdr-council log <dir>              add the council to the private council log
 #   herdr-council log --pending          logged councils whose outcome isn't recorded yet
 #   herdr-council outcome <dir> <text>   record later how the decision turned out
 #
@@ -497,6 +498,33 @@ cmd_measure() {
   cat "$dir/measures.md"
 }
 
+cmd_improve() {   # hand the approved audit proposals to the Herdr agent (the one working in this repo)
+  local dir; dir=$(need_dir "${1:-}") || exit 1; shift
+  local decision="$*"
+  [ -n "$decision" ] || die "say what Pierre approved: herdr-council improve <dir> \"proposals 1 and 3; on 2 he says ...\""
+  [ -n "${HC_TERMINAL_ID:-}" ] || die "run it from the chair's terminal"
+  local audits; audits=$(cd "$dir" && ls audit*.md 2>/dev/null | tr '\n' ' ')
+  [ -n "$audits" ] || die "no audit*.md in $dir"
+  local me="$HC_TERMINAL_ID" mycwd target task
+  task="Council improvement, from the chair of the council in $dir (terminal $me). Pierre approved these audit proposals: $decision. They are in the section 'Proposals' of $audits in that folder. Apply only what he approved to the council library in $repo (council/chair.md, member.md, auditor.md, methods/, lenses/, bin/herdr-council). This repo is public: put no project names, people, client details, hosts or paths from the council in the files or the commit message; cite it as 'a <date> project council, audit items N'. Test script changes on a copy of the council folder, never on the folder itself. Commit (push only if Pierre asks), then report what changed and the commit id with: hc send $me '<summary>'"
+  mycwd=$(hc get "$me" 2>/dev/null | jq -r '.cwd // empty')
+  if [ "$mycwd" = "$repo" ]; then
+    printf 'You are the Herdr agent (working in %s): apply them yourself.\n%s\n' "$repo" "$task"; return 0
+  fi
+  target=$(hc ls --json 2>/dev/null | jq -r --arg r "$repo" --arg me "$me" \
+    '.terminals[] | select(.state == "live" and .agent == "claude-code" and .cwd == $r and .address != $me) | .address' | head -n 1)
+  if [ -n "$target" ]; then
+    hc send "$target" "$task" >/dev/null || die "couldn't reach the Herdr agent $target"
+    echo "Sent to the Herdr agent ($target, working in $repo). It reports here when done; then log the council."
+  else
+    local c; c=$(command -v claude) || die "claude isn't on PATH"
+    target=$(hc run --bg --name "herdr-improve" --cwd "$repo" "$c" "$task" 2>&1 | jq -r '.address // empty')
+    [ -n "$target" ] || die "no Herdr agent is running and a helper couldn't be started"
+    echo "No Herdr agent is running: started helper $target in $repo. It reports here when done; wait with hc wait --children, then log the council."
+  fi
+  state_set "$dir" --arg t "$target" --arg d "$decision" '.improve = {to: $t, approved: $d}'
+}
+
 cmd_audit() {
   local dir; dir=$(need_dir "${1:-}") || exit 1; shift
   local model=sonnet effort=high out=audit.md
@@ -568,5 +596,6 @@ case "${1:-}" in
   audit) shift; cmd_audit "$@" ;;
   log) shift; if [ "${1:-}" = "--pending" ]; then cmd_pending; else cmd_log "$@"; fi ;;
   outcome) shift; cmd_outcome "$@" ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  improve) shift; cmd_improve "$@" ;;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
