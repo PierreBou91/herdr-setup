@@ -28,6 +28,8 @@ set -uo pipefail
 self=$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || echo "$0")")" && pwd -P)
 repo=$(cd -- "$self/.." && pwd -P)
 lib="$repo/council"
+# The council log names projects and decisions: keep it out of the (public) repo.
+logf_default="${HERDR_COUNCIL_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-council/log.md}"
 
 die() { echo "herdr-council: $*" >&2; exit 1; }
 need_dir() { [ -n "${1:-}" ] && [ -d "$1" ] || die "no council folder: ${1:-}"; cd -- "$1" && pwd -P; }
@@ -389,11 +391,25 @@ cmd_close() {
 # Computed from the position files; approximate by design (text overlap, not meaning).
 cmd_measure() {
   local dir; dir=$(need_dir "${1:-}") || exit 1
-  local rows="[]" f r id st key cf nclaims refs kept changed because agree words
+  local rows="[]" f r id st key named cf nclaims refs kept changed because agree words
   for f in $(cd "$dir" && ls r*/*.md 2>/dev/null | grep -v '/packet-' | grep -v '/chair.md$' | sort -t/ -k1.2n); do
     r=${f%%/*}; r=${r#r}; id=$(basename "$f" .md)
     st=$(front_get "$dir/$f" stance); cf=$(front_get "$dir/$f" confidence)
     key=$(printf '%s' "$st" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[^a-z0-9]*//; s/[^a-z0-9].*$//')
+    # Every option letter the stance names ("D now, then A; no B" -> A+D), negated ones left out.
+    named=$(printf '%s' "$st" | awk '{
+      gsub(/[^A-Za-z]+/, " "); n = split($0, w, " ")
+      for (i = 1; i <= n; i++) {
+        if (w[i] !~ /^[A-Z]$/) continue
+        neg = 0
+        for (j = i - 1; j >= 1 && j >= i - 2; j--) {
+          if (w[j] ~ /^[A-Z]$/) break
+          if (tolower(w[j]) ~ /^(no|not|nor|drop|reject|refuse|never|without|against|skip|exclude)$/) neg = 1
+        }
+        if (!neg) seen[w[i]] = 1
+      }
+      out = ""; for (c = 65; c <= 90; c++) { l = sprintf("%c", c); if (l in seen) out = out (out == "" ? "" : "+") l }
+      print out }')
     nclaims=$(grep -cE '^\s*-\s*\[C[0-9]+\]' "$dir/$f" || true)
     refs=$(grep -oE '\b[A-Z]:C[0-9]+' "$dir/$f" | sort -u | wc -l | tr -d ' ')
     kept=$(grep -ciE '^\s*-\s*kept\b' "$dir/$f" || true)
@@ -401,10 +417,10 @@ cmd_measure() {
     because=$(grep -iE '^\s*-\s*changed\b' "$dir/$f" | grep -ciE 'because.*[A-Z]:C[0-9]+' || true)
     agree=$(grep -ciE '\b(i agree|agree with|good point|great point|fair point)\b' "$dir/$f" || true)
     words=$(body "$dir/$f" | wc -w | tr -d ' ')
-    rows=$(jq -c --argjson r "$r" --arg id "$id" --arg st "$st" --arg key "$key" --arg cf "$cf" \
+    rows=$(jq -c --argjson r "$r" --arg id "$id" --arg st "$st" --arg key "$key" --arg named "$named" --arg cf "$cf" \
       --argjson n "${nclaims:-0}" --argjson refs "${refs:-0}" --argjson kept "${kept:-0}" --argjson ch "${changed:-0}" \
       --argjson bc "${because:-0}" --argjson ag "${agree:-0}" --argjson w "${words:-0}" \
-      '. + [{round: $r, seat: $id, stance: $st, key: $key, confidence: ($cf | tonumber? // null), claims: $n,
+      '. + [{round: $r, seat: $id, stance: $st, key: $key, named: $named, confidence: ($cf | tonumber? // null), claims: $n,
              cited_claims: $refs, kept: $kept, changed: $ch, changed_with_cause: $bc, agreement_phrases: $ag, words: $w}]' <<<"$rows")
   done
   # Novelty: share of each position's word trigrams not seen in any earlier round.
@@ -440,6 +456,8 @@ cmd_measure() {
       by_round: [by_round[] | {
         round: .[0].round,
         stances: (map({(.seat): .key}) | add),
+        named: (map({(.seat): .named}) | add),
+        same_named: (group_by(.named) | map(select(length > 1 and .[0].named != "") | {options: .[0].named, seats: map(.seat)})),
         distinct_stances: (map(.key) | unique | length),
         unanimous: ((map(.key) | unique | length) == 1),
         mean_confidence: ((map(.confidence // empty) | add) / ((map(.confidence // empty) | length) | if . == 0 then 1 else . end)),
@@ -468,6 +486,7 @@ cmd_measure() {
     "|---|---|---|---|---|",
     (.by_round[] | "| \(.round) | \(.stances | to_entries | map("\(.key)=\(.value)") | join(", ")) | \(.unanimous) | \(.mean_confidence | tostring | .[0:4]) | \(.mean_novelty // "-" | tostring | .[0:4]) |"),
     "",
+    (.by_round[] | "- Options named, round \(.round) (letters anywhere in the stance, negated ones left out; approximate): \(.named | to_entries | map("\(.key)=\(if .value == "" then "-" else .value end)") | join(", "))\(if (.same_named | length) > 0 then "; same options: " + (.same_named | map("\(.seats | join(", ")) (\(.options))") | join("; ")) else "" end)"),
     "- Round-1 majority: \(.round1_majority); final stances \(if .final_matches_round1_majority then "match" else "differ from" end) it.",
     "- Disagreement collapsed in round: \(.collapse_round // "never")",
     "- Stance changes: \(if (.stance_changes | length) == 0 then "none" else (.stance_changes | map("\(.seat) r\(.round): \(.from)→\(.to)\(if .with_cause then "" else " (no cited cause)" end)") | join("; ")) end)",
@@ -498,7 +517,8 @@ cmd_audit() {
 
 cmd_log() {
   local dir; dir=$(need_dir "${1:-}") || exit 1
-  local logf="$lib/log.md" rec scores
+  local logf="$logf_default" rec scores
+  mkdir -p "$(dirname -- "$logf")"
   [ -f "$logf" ] || printf '# Council log\n\nOne entry per council. Outcomes are added later with `herdr-council outcome`.\n' > "$logf"
   rec=$(sed -n 's/^\*\*Recommendation[^:]*:\*\*[[:space:]]*//p; s/^Recommendation:[[:space:]]*//p' "$dir/memo.md" 2>/dev/null | head -n 1)
   scores=$(sed -n 's/^\*\*Overall[^:]*:\*\*[[:space:]]*//p; s/^Overall score:[[:space:]]*//p' "$dir/audit.md" 2>/dev/null | head -n 1)
@@ -512,11 +532,11 @@ cmd_log() {
     echo "- Audit: ${scores:-see audit.md}"
     echo "- Outcome: (not recorded yet)"
   } >> "$logf"
-  echo "Logged in $logf (commit it in herdr-setup to sync)."
+  echo "Logged in $logf (private to this machine; set HERDR_COUNCIL_LOG to keep it elsewhere)."
 }
 
 cmd_pending() {   # councils in the log with no outcome yet
-  local logf="$lib/log.md"
+  local logf="$logf_default"
   [ -f "$logf" ] || { echo "No councils logged yet."; return 0; }
   awk '/^## / { name = substr($0, 4) } /^- Outcome: \(not recorded yet\)/ { print "- " name }' "$logf"
 }
@@ -524,7 +544,7 @@ cmd_pending() {   # councils in the log with no outcome yet
 cmd_outcome() {
   local dir; dir=$(need_dir "${1:-}") || exit 1; shift
   [ -n "${1:-}" ] || die "usage: herdr-council outcome <dir> <text>"
-  local logf="$lib/log.md" key; key="## $(basename "$dir"):"
+  local logf="$logf_default" key; key="## $(basename "$dir"):"
   grep -qF "$key" "$logf" 2>/dev/null || die "not in the log yet (herdr-council log $dir)"
   awk -v key="$key" -v text="$*" -v when="$(date +%Y-%m-%d)" '
     index($0, key) == 1 { inside = 1 }

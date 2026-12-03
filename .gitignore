@@ -6,3 +6,6 @@ mods/*/jsconfig.json
 docs/tests/*.results.md
 *.files/
 *.shots/
+
+# Council log: private, kept in ~/.local/state/herdr-council/
+council/log.md

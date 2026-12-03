@@ -38,6 +38,11 @@ If information is missing that only Pierre has, ask him first with a questions s
 (`herdr-ask`, see `herdr-ask --spec`): several questions at once, your recommendations
 pre-selected, files and links welcome.
 
+**Before convening, list the facts that would change the decision and that only Pierre or
+the user holds** (e.g. why a piece of work stopped). Ask them in that questions sheet first,
+so the brief carries the answers. If you can't get them, convene at most 3 seats in the fast
+lane and put the missing fact first in the memo's Decisions.
+
 ## 2. Seats
 A seat = **method** (how it thinks, with obligations) + **lens** (what it looks through,
 and its inputs) + model + effort + program. `herdr-council library` lists them.
@@ -82,7 +87,12 @@ After each round, decide:
 - **Unanimous or nearly in round 1?** Add a challenger or pre-mortem pass before anything
   else: write the method into a seat (`herdr-council round <dir> --only <seat>` with a
   chair note asking that seat to apply the premortem/challenger method), or ask all seats
-  to do it.
+  to do it. Stance letters show only each seat's leading choice: before calling a round
+  unanimous or split, compare the stances themselves and the options each one names
+  (`measure` lists them, e.g. `A+D` for "D now, then A").
+- **`max_rounds` is 1 and round 1 is nearly unanimous?** Don't close on the cap: run one
+  `--only` seat with the challenger method on the majority path, or say in the memo's first
+  line that the result is untested and ask Pierre whether to raise the cap.
 - **Find the cruxes**: the 1–3 points where positions really differ and that would change
   the decision. Write `r<N+1>/chair.md` before starting the round:
   ```markdown
@@ -111,8 +121,12 @@ the last round:
 
 ## Why
 ## Where the council agreed
+## Facts checked / not checked
+<every fact two or more seats rely on, marked checked (against a primary source) or
+unchecked; never state an unchecked fact as agreed>
 ## Disagreements and minority report
-<every unresolved objection, who held it (by seat), and why it wasn't adopted>
+<every unresolved objection, who held it (by seat), and why it wasn't adopted; and each
+seat's strongest counter-argument against the recommended path>
 ## Positions set aside
 <every round-1 stance not carried into the recommendation, with the stated reason>
 ## Decisions for Pierre
