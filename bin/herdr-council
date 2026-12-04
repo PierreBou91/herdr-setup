@@ -15,7 +15,8 @@
 #   herdr-council view <dir> [--focus]   open the Council view in a new tab (start does it too)
 #   herdr-council measure <dir>          computed debate measures -> measures.json, measures.md
 #   herdr-council close <dir>            stop the members (keeps all files)
-#   herdr-council audit <dir> [--model M] [--effort E] [--out F]   start an auditor; it writes audit.md (or F)
+#   herdr-council audit <dir> [--program claude|codex] [--model M] [--effort E] [--out F]
+#                                        start an auditor; it writes audit.md (or F)
 #   herdr-council improve <dir> <what Pierre approved>   hand approved audit proposals to the Herdr agent
 #   herdr-council log <dir>              add the council to the private council log
 #   herdr-council log --pending          logged councils whose outcome isn't recorded yet
@@ -41,16 +42,12 @@ front() { awk 'NR==1 && $0!="---"{exit} NR>1 && $0=="---"{exit} NR>1{print}' "$1
 front_get() { front "$1" | sed -n "s/^$2:[[:space:]]*//p" | head -n 1; }
 body() { awk 'NR==1 && $0=="---"{f=1; next} f && $0=="---"{f=0; next} !f{print}' "$1"; }
 
-# The program and options that run one seat. Only Claude Code for now; add a
-# case per program (codex, gemini, pi...) when they're installed.
-launch_argv() {   # launch_argv <program> <model> <effort> <council dir> [extra allowed tools]  -> one argument per line
-  case "$1" in
-    claude)
-      local c; c=$(command -v claude) || die "claude isn't on PATH"
-      printf '%s\n' "$c" --model "$2" --effort "$3" --permission-mode dontAsk \
-        --allowedTools "Read Glob Grep WebSearch WebFetch Write(/$4/**) Edit(/$4/**)${5:+ $5}" -- ;;
-    *) die "program '$1' isn't supported yet (only claude)" ;;
-  esac
+. "$repo/lib/agents.sh"
+
+# The command that runs one seat or auditor (lib/agents.sh): it may read
+# anything and write only in the council folder.
+launch_argv() {   # launch_argv <agent> <model> <effort> <council dir> [may_send 1]  -> one argument per line
+  agent_seat_argv "$@" || die "can't start a seat with program '$1' (known: $AGENTS)"
 }
 
 cmd_guide() { cat "$lib/chair.md"; }
@@ -511,14 +508,18 @@ cmd_improve() {   # hand the approved audit proposals to the Herdr agent (the on
   if [ "$mycwd" = "$repo" ]; then
     printf 'You are the Herdr agent (working in %s): apply them yourself.\n%s\n' "$repo" "$task"; return 0
   fi
-  target=$(hc ls --json 2>/dev/null | jq -r --arg r "$repo" --arg me "$me" \
-    '.terminals[] | select(.state == "live" and .agent == "claude-code" and .cwd == $r and .address != $me) | .address' | head -n 1)
+  local apps="" a; for a in $AGENTS; do apps="$apps $(agent_app "$a")"; done
+  target=$(hc ls --json 2>/dev/null | jq -r --arg r "$repo" --arg me "$me" --arg apps "$apps" \
+    '($apps | split(" ") | map(select(. != ""))) as $known | .terminals[] | select(.state == "live" and ((.agent // "") as $g | $known | index($g)) and .cwd == $r and .address != $me) | .address' | head -n 1)
   if [ -n "$target" ]; then
     hc send "$target" "$task" >/dev/null || die "couldn't reach the Herdr agent $target"
     echo "Sent to the Herdr agent ($target, working in $repo). It reports here when done; then log the council."
   else
-    local c; c=$(command -v claude) || die "claude isn't on PATH"
-    target=$(hc run --bg --name "herdr-improve" --cwd "$repo" "$c" "$task" 2>&1 | jq -r '.address // empty')
+    # A helper on the chair's own agent (Claude Code if that can't be told).
+    local ag argv=(); ag=$(agent_of_app "$(hc get "$me" 2>/dev/null | jq -r '.status.app // empty')") || ag=claude
+    while IFS= read -r a; do argv+=("$a"); done < <(agent_helper_argv "$ag")
+    [ ${#argv[@]} -gt 0 ] || die "$(agent_label "$ag") isn't on PATH"
+    target=$(hc run --bg --name "herdr-improve" --cwd "$repo" "${argv[@]}" "$task" 2>&1 | jq -r '.address // empty')
     [ -n "$target" ] || die "no Herdr agent is running and a helper couldn't be started"
     echo "No Herdr agent is running: started helper $target in $repo. It reports here when done; wait with hc wait --children, then log the council."
   fi
@@ -527,20 +528,20 @@ cmd_improve() {   # hand the approved audit proposals to the Herdr agent (the on
 
 cmd_audit() {
   local dir; dir=$(need_dir "${1:-}") || exit 1; shift
-  local model=sonnet effort=high out=audit.md
-  while [ $# -gt 0 ]; do case "$1" in --model) model=$2; shift 2;; --effort) effort=$2; shift 2;; --out) out=$2; shift 2;; *) shift;; esac; done
+  local model=sonnet effort=high out=audit.md program=claude
+  while [ $# -gt 0 ]; do case "$1" in --program) program=$2; shift 2;; --model) model=$2; shift 2;; --effort) effort=$2; shift 2;; --out) out=$2; shift 2;; *) shift;; esac; done
   [ -f "$dir/memo.md" ] || die "write memo.md before the audit"
   [ -n "${HC_TERMINAL_ID:-}" ] || die "run it from the chair's terminal"
   cmd_measure "$dir" >/dev/null
   local project slug argv=() a t
   project=$(state_get "$dir" .project); slug=$(basename "$dir" | sed -E 's/^[0-9-]+//' | cut -c1-20)
-  while IFS= read -r a; do argv+=("$a"); done < <(launch_argv claude "$model" "$effort" "$dir" "Bash(hc send:*)")
+  while IFS= read -r a; do argv+=("$a"); done < <(launch_argv "$program" "$model" "$effort" "$dir" 1)
   t=$(hc run --bg --name "$(printf 'c-%s-audit-%s' "$(printf '%s' "$slug" | cut -c1-12)" "$model" | cut -c1-32)" --cwd "$project" "${argv[@]}" \
     "You are the auditor of a finished council. Read $lib/auditor.md and follow it. The council folder is $dir (brief.md, seats.json, state.json with the anonymous labels, r*/ positions and packets, memo.md, measures.md). The library is $lib. Write $dir/$out (instead of audit.md), then report with: hc send $HC_TERMINAL_ID 'audit done: $dir/$out'." \
     2>&1 | jq -r '.address // empty')
   [ -n "$t" ] || die "couldn't start the auditor"
   state_set "$dir" --arg t "$t" --arg o "$out" '.auditors[$o] = $t'
-  echo "Auditor started as $t ($model, $effort). It reports here when $out is written."
+  echo "Auditor started as $t ($program $model, $effort). It reports here when $out is written."
 }
 
 cmd_log() {
@@ -597,5 +598,5 @@ case "${1:-}" in
   log) shift; if [ "${1:-}" = "--pending" ]; then cmd_pending; else cmd_log "$@"; fi ;;
   outcome) shift; cmd_outcome "$@" ;;
   improve) shift; cmd_improve "$@" ;;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

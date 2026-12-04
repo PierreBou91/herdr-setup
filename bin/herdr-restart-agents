@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # herdr-restart-agents [--dry-run] [terminal...]
 #
-# Restarts Claude Code agents in Herdr that aren't busy, so they pick up new
-# CLAUDE.md instructions, hooks and settings: exits each one with /exit and
-# resumes the same conversation with `claude --resume <session id>` in the
-# shell that remains.
+# Restarts coding agents in Herdr (Claude Code, Codex: lib/agents.sh) that
+# aren't busy, so they pick up new instructions, hooks and settings: exits each
+# one with /exit and resumes the same conversation (`claude --resume <id>`,
+# `codex resume <id>`) in the shell that remains.
 #
-# Without terminals: every Claude Code agent in Herdr. An agent is skipped when
-# it is working or waiting for the person (blocked), has something typed in its
-# prompt, or isn't a Claude Code session this script can resume.
+# Without terminals: every coding agent in Herdr. An agent is skipped when it
+# is working or waiting for the person (blocked), has something typed in its
+# prompt, or isn't a session this script can resume.
 # Prints one line per agent: "<terminal> <restarted|skipped|failed|would restart>: <why>".
 set -uo pipefail
 
 # Type as the person would: hc tags text from an agent's terminal.
 unset HC_TERMINAL_ID HC_SCOPE
+
+self=$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || echo "$0")")" && pwd -P)
+. "$self/../lib/agents.sh"
+apps=""; for a in $AGENTS; do apps="$apps $(agent_app "$a")"; done
 
 dry=0
 if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
@@ -23,75 +27,48 @@ if [ $# -gt 0 ]; then
 else
   targets=()   # (no mapfile: macOS ships bash 3.2)
   while IFS= read -r t; do [ -n "$t" ] && targets+=("$t"); done \
-    < <(herdr-app ls | jq -r '.spaces[].tabs[].terminals[] | select(.app == "claude-code") | .terminal')
+    < <(herdr-app ls | jq -r --arg apps "$apps" '($apps | split(" ") | map(select(. != ""))) as $k | .spaces[].tabs[].terminals[] | select((.app // "") as $a | $k | index($a)) | .terminal')
 fi
 
-# Flags worth keeping from the original command line; everything else (a first
-# prompt, --continue, --resume <id>) is dropped.
-keep_flags() {
-  local out=() a
-  while [ $# -gt 0 ]; do
-    a=$1; shift
-    case "$a" in
-      --model|--permission-mode|--effort|--agent|--settings|--add-dir|--mcp-config|--fallback-model)
-        if [ $# -gt 0 ]; then out+=("$a" "$1"); shift; fi ;;
-      --model=*|--permission-mode=*|--effort=*|--agent=*|--settings=*|--add-dir=*|--mcp-config=*|--fallback-model=*|\
-      --dangerously-skip-permissions|--verbose|--ide|--chrome|--no-chrome)
-        out+=("$a") ;;
-      --resume|-r)
-        # Its session id, when given, goes too.
-        [ $# -gt 0 ] && [[ "$1" != -* ]] && shift ;;
-    esac
-  done
-  [ ${#out[@]} -gt 0 ] && printf '%q ' "${out[@]}"
-}
-
 restart_one() {
-  local t=$1 j state pid argv0 sid flags screen prompt i
+  local t=$1 j state pid argv0 ag sid flags screen line i
   j=$(hc get "$t" --json 2>/dev/null) || { echo "$t failed: no such terminal"; return; }
   state=$(jq -r '.status.state // .status // "none"' <<<"$j")
   case "$state" in
     idle|done) ;;
     working) echo "$t skipped: working"; return ;;
     blocked) echo "$t skipped: waiting for you"; return ;;
-    *) echo "$t skipped: not a Claude Code agent right now"; return ;;
+    *) echo "$t skipped: not a coding agent right now"; return ;;
   esac
   pid=$(jq -r '.foreground.pid // empty' <<<"$j")
   argv0=$(jq -r '.foreground.argv[0] // empty' <<<"$j")
-  if [ -z "$pid" ] || [ "$(basename -- "$argv0")" != claude ]; then
-    echo "$t skipped: Claude isn't what's running in it"; return
+  if [ -z "$pid" ] || ! ag=$(agent_of_argv0 "$argv0"); then
+    echo "$t skipped: no known coding agent is running in it"; return
   fi
-  sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
-  [ -n "$sid" ] || { echo "$t skipped: no session record for Claude (pid $pid)"; return; }
-  if [ "$(jq -r '.status // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)" = busy ]; then
-    echo "$t skipped: working"; return
-  fi
+  sid=$(agent_session_of_pid "$ag" "$pid")
+  [ -n "$sid" ] || { echo "$t skipped: no session record for $(agent_label "$ag") (pid $pid)"; return; }
+  if agent_busy "$ag" "$pid"; then echo "$t skipped: working"; return; fi
 
-  # Never lose a draft: the input line (the last line starting with ❯) must be
-  # empty, or show only Claude's "Try ..." placeholder.
+  # Never lose a draft: the agent's input line must be empty (or a placeholder).
   screen=$(hc read "$t" --lines 0 2>/dev/null)
-  # (Claude pads the empty input with a non-breaking space.)
-  # (In bash, not sed: BSD sed on macOS doesn't understand \x escapes.)
-  prompt=$(grep -E '^❯' <<<"$screen" | tail -n 1)
-  prompt=${prompt//$'\xc2\xa0'/ }
-  prompt=$(sed -E 's/^❯[[:space:]]*//; s/[[:space:]]+$//' <<<"$prompt")
-  if [ -n "$prompt" ] && ! [[ "$prompt" =~ ^Try\ \" ]]; then
+  if ! agent_input_empty "$ag" "$screen"; then
     echo "$t skipped: something is typed in its prompt"; return
   fi
 
-  flags=$(eval "keep_flags $(jq -r '.foreground.argv[1:] | map(@sh) | join(" ")' <<<"$j")")
+  flags=$(eval "agent_keep_flags $ag $(jq -r '.foreground.argv[1:] | map(@sh) | join(" ")' <<<"$j")")
+  line=$(agent_resume_line "$ag" "$sid" "$flags")
   if [ $dry -eq 1 ]; then
-    echo "$t would restart: claude --resume $sid ${flags}"; return
+    echo "$t would restart: $line"; return
   fi
 
   hc send "$t" "/exit" >/dev/null 2>&1 || { echo "$t failed: couldn't send /exit"; return; }
   for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-  if kill -0 "$pid" 2>/dev/null; then echo "$t failed: Claude didn't exit within 20 s"; return; fi
+  if kill -0 "$pid" 2>/dev/null; then echo "$t failed: $(agent_label "$ag") didn't exit within 20 s"; return; fi
   sleep 1   # let the shell draw its prompt
-  if hc send "$t" "claude --resume $sid ${flags% }" >/dev/null 2>&1; then
-    echo "$t restarted: claude --resume $sid ${flags% }"
+  if hc send "$t" "$line" >/dev/null 2>&1; then
+    echo "$t restarted: $line"
   else
-    echo "$t failed: Claude exited but couldn't type the resume command; run: claude --resume $sid"
+    echo "$t failed: $(agent_label "$ag") exited but couldn't type the resume command; run: $line"
   fi
 }
 

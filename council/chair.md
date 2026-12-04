@@ -53,6 +53,9 @@ and its inputs) + model + effort + program. `herdr-council library` lists them.
   look narrow. Keep **premortem** and **challenger** for later rounds (see 4).
 - Models: strong models for every member (a weaker model "for variety" drags the others
   down). Default: opus, high effort; Pierre is happy to mix in fable (also strong).
+- Program: `claude` or `codex` (any agent known to `lib/agents.sh`). A Codex seat brings
+  another model family; give it a Codex model (e.g. `gpt-6.2-sol`) or a Claude name to
+  mean Codex's default model. Effort: low, medium, high, xhigh (max = xhigh for Codex).
 - **A method or lens the library lacks?** Write it into the seat as `method_text` or
   `lens_text` (same shape as the library files: what it does, obligations), and ask Pierre
   whether to **keep** it in the library or use it **one-off**. Kept ones are saved as
@@ -141,7 +144,8 @@ Mark assigned objections (premortem, challenger) as assigned. Then open it for P
 
 ## 6. After Pierre answers
 - **Approved:** close the members (`herdr-council close <dir>`), start the audit
-  (`herdr-council audit <dir>`; it runs on a different model from yours by default), and
+  (`herdr-council audit <dir>`; it runs on a different model from yours by default; with
+  Codex installed, `--program codex` gives an auditor from another model family), and
   when it reports, log the council (`herdr-council log <dir>`).
 - **Sent back** with a reason or angle: write it into `r<N+1>/chair.md` (`## all`), run 1–2
   more rounds, revise the memo, open it again.

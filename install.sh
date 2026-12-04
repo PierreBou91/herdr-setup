@@ -12,7 +12,8 @@
 #   agents/herdr.md  -> the herdr block of ~/.agents/AGENTS.md, the instructions
 #                       every agent reads (bin/agents-md: Claude Code imports the
 #                       file from ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md links to it)
-#   Claude Code hooks added to ~/.claude/settings.json if missing (others kept)
+#   agents' hooks added if missing (others kept): Claude Code ~/.claude/settings.json
+#   (plan view, bring back after reboot), Codex ~/.codex/hooks.json (bring back)
 #
 # Works with the bash that ships with macOS (3.2). Needs jq.
 set -euo pipefail
@@ -57,7 +58,7 @@ command -v herdr-app >/dev/null 2>&1 || say "Note: no herdr-app here (a server?)
 
 say "Commands"
 for f in "$repo"/bin/*; do link "$f" "$HOME/.local/bin/$(basename -- "$f")"; done
-say "Claude Code hooks"
+say "Hook scripts"
 for f in "$repo"/hooks/*; do link "$f" "$HOME/.claude/hooks/$(basename -- "$f")"; done
 say "Herdr views"
 for d in "$repo"/mods/*/; do d=${d%/}; link "$d" "$apphome/mods/$(basename -- "$d")"; done
@@ -74,27 +75,39 @@ fi
 # Older installs imported ~/.claude/herdr.md; the text now lives in the herdr block.
 if [ -L "$HOME/.claude/herdr.md" ]; then do_ rm -- "$HOME/.claude/herdr.md"; [ $dry -eq 1 ] || say "  removed the old link ~/.claude/herdr.md"; changed=1; fi
 
-# settings.json: add our hooks unless a hook already runs them.
-settings="$HOME/.claude/settings.json"
-[ -f "$settings" ] || { [ $dry -eq 1 ] || { mkdir -p "$HOME/.claude"; printf '{}\n' > "$settings"; }; }
-add_hook() {   # add_hook <event> <matcher or ""> <command> <needle>
-  local event=$1 matcher=$2 cmd=$3 needle=$4 has
+# Agents' hook files: add our hooks unless a hook already runs them. Claude
+# Code and Codex read the same JSON shape (Claude: settings.json, Codex:
+# hooks.json, whose new hooks you trust once with /hooks).
+add_hook() {   # add_hook <file> <event> <matcher or ""> <command> <needle>
+  local settings=$1 event=$2 matcher=$3 cmd=$4 needle=$5 has rel
+  rel=${settings#"$HOME"/}
+  [ -f "$settings" ] || { [ $dry -eq 1 ] || { mkdir -p "$(dirname -- "$settings")"; printf '{}\n' > "$settings"; }; }
   has=$(jq --arg e "$event" --arg n "$needle" \
     '[.hooks[$e][]?.hooks[]?.command | select(contains($n))] | length' "$settings" 2>/dev/null || echo 0)
   [ "$has" != 0 ] && return 0
-  if [ $dry -eq 1 ]; then say "  would: add a $event hook running $needle"; changed=1; return 0; fi
-  mkdir -p "$backup/.claude"; [ -f "$backup/.claude/settings.json" ] || cp -p "$settings" "$backup/.claude/settings.json"
+  if [ $dry -eq 1 ]; then say "  would: add a $event hook running $needle to ~/$rel"; changed=1; return 0; fi
+  mkdir -p "$(dirname -- "$backup/$rel")"; [ -f "$backup/$rel" ] || cp -p "$settings" "$backup/$rel"
   jq --arg e "$event" --arg m "$matcher" --arg c "$cmd" \
     '.hooks[$e] = ((.hooks[$e] // []) + [ (if $m == "" then {} else {matcher: $m} end)
       + {hooks: [{type: "command", command: $c, timeout: 15}]} ])' "$settings" > "$settings.tmp" \
     && mv "$settings.tmp" "$settings"
-  say "  ~/.claude/settings.json: added a $event hook ($needle)"
+  say "  ~/$rel: added a $event hook ($needle)"
   changed=1
 }
-say "Claude Code settings"
-add_hook PreToolUse ExitPlanMode 'bash "$HOME/.claude/hooks/herdr-plan.sh"' herdr-plan.sh
-add_hook SessionStart "" '"$HOME/.local/bin/herdr-resume" hook' herdr-resume
-add_hook SessionEnd "" '"$HOME/.local/bin/herdr-resume" hook' herdr-resume
+resume_hook='"$HOME/.local/bin/herdr-resume" hook'
+if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
+  say "Claude Code hooks"
+  settings="$HOME/.claude/settings.json"
+  add_hook "$settings" PreToolUse ExitPlanMode 'bash "$HOME/.claude/hooks/herdr-plan.sh"' herdr-plan.sh
+  add_hook "$settings" SessionStart "" "$resume_hook" herdr-resume
+  add_hook "$settings" SessionEnd "" "$resume_hook" herdr-resume
+fi
+codex_home=${CODEX_HOME:-$HOME/.codex}
+if [ -d "$codex_home" ] || command -v codex >/dev/null 2>&1; then
+  say "Codex hooks (trust new ones once: /hooks in Codex)"
+  add_hook "$codex_home/hooks.json" SessionStart "" "$resume_hook" herdr-resume
+  add_hook "$codex_home/hooks.json" SessionEnd "" "$resume_hook" herdr-resume
+fi
 
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
@@ -103,7 +116,7 @@ esac
 
 if [ $dry -eq 1 ]; then say "Dry run: nothing changed."
 elif [ $changed -eq 1 ]; then
-  say "Done. Restart Claude sessions to pick up the instructions and hooks (Herdr: \"Restart or bring back Claude agents\")."
+  say "Done. Restart agent sessions to pick up the instructions and hooks (Herdr: \"Restart or bring back coding agents\")."
   [ -d "$backup" ] && say "Previous files: ${backup/#$HOME/~}"
 else say "Already up to date."
 fi

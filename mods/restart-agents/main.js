@@ -1,9 +1,9 @@
-// Restart or bring back Claude agents: a dialog (command palette).
-// - Restart: exits the idle Claude Code agents you pick and resumes the same
-//   conversations, so they pick up new CLAUDE.md instructions, hooks and
+// Restart or bring back coding agents (Claude Code, Codex): a dialog (command palette).
+// - Restart: exits the idle agents you pick and resumes the same
+//   conversations, so they pick up new instructions, hooks and
 //   settings (~/.local/bin/herdr-restart-agents).
 // - Bring back: after a reboot, crash or logout, Herdr's terminals come back as
-//   plain shells. This resumes the Claude conversation each one had, and reruns
+//   plain shells. This resumes the agent conversation each one had, and reruns
 //   remembered commands such as the keep-awake one (~/.local/bin/herdr-resume).
 // Both scripts re-check each terminal before typing anything.
 import { View, div } from "gpui-kit";
@@ -11,6 +11,8 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, exec, home, theme, props, closeOverlay } from "herdr";
 
 const READY = new Set(["idle", "done"]);
+// Agents the scripts know (lib/agents.sh): Herdr app name -> label.
+const AGENT_APPS = { "claude-code": "Claude Code", codex: "Codex" };
 const WHY_NOT = { working: "Working", blocked: "Waiting for you" };
 const BOOST_OFF = "echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost";
 
@@ -39,7 +41,7 @@ export default class RestartAgents extends View {
   }
 
   list() {
-    return agents().filter((a) => a.app === "claude-code" && a.pane);
+    return agents().filter((a) => a.app in AGENT_APPS && a.pane);
   }
 
   chosen() {
@@ -137,7 +139,7 @@ export default class RestartAgents extends View {
           .child(tick(on))
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(placeLabel(b.where) || b.terminal))
           .child(div().w(190).flex_none().truncate().text_size(11.5).text_color(t.dim)
-            .child(b.kind === "claude" ? "Claude conversation" : b.command));
+            .child(b.kind === "command" ? b.command : `${b.kind === "codex" ? "Codex" : "Claude"} conversation`));
       });
       const restartRows = all.map((a) => {
         const ready = READY.has(a.status);
@@ -163,7 +165,7 @@ export default class RestartAgents extends View {
         .when(items.length > 0, (el) => el.child(heading("Bring back after a restart")).children(backRows))
         .when(all.length > 0, (el) => el.when(items.length > 0, (e2) => e2.child(heading("Restart"))).children(restartRows))
         .when(all.length === 0 && this.back !== null && items.length === 0,
-          (el) => el.child(div().px(8).text_size(12.5).text_color(t.muted).child("No Claude Code agents are open, and nothing to bring back.")));
+          (el) => el.child(div().px(8).text_size(12.5).text_color(t.muted).child("No coding agents are open, and nothing to bring back.")));
     }
 
     const n = this.chosen().length + this.chosenBack().length;
@@ -180,9 +182,9 @@ export default class RestartAgents extends View {
     return v_flex().id("ra-root").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape" && !this.running) { this.close(); cx.stop_propagation(); } })
       .w_full().p(18).bg(t.popover).text_color(t.foreground)
-      .child(div().text_size(15).font_semibold().child("Restart Claude agents"))
+      .child(div().text_size(15).font_semibold().child("Restart coding agents"))
       .child(div().pt(6).pb(8).text_size(12).text_color(t.muted)
-        .child("Restart: each one exits and resumes the same conversation, so it picks up new CLAUDE.md instructions, hooks and settings. Agents that are working, waiting for you, or have something typed are left alone. Bring back: after a reboot, resumes each terminal's Claude conversation and reruns remembered commands."))
+        .child("Restart: each one exits and resumes the same conversation, so it picks up new instructions, hooks and settings. Agents that are working, waiting for you, or have something typed are left alone. Bring back: after a reboot, resumes each terminal's agent conversation (Claude Code, Codex) and reruns remembered commands."))
       .child(body)
       .child(footer);
   }

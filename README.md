@@ -12,7 +12,8 @@ set of instructions every agent reads.
 | **Test view** (`mods/test`, `bin/herdr-test`) | When the user has to try something by hand, the agent writes a test sheet (`herdr-test --spec` for the format) and opens it with `herdr-test <file>`. Each step gets Pass / Fail / Skip, notes and attached files (screenshots, logs: any file); command blocks get **Run** and **Copy**, links get **Open**. Results go back to the agent as a message and to `<sheet>.results.md`. |
 | **Ask view** (`mods/ask`, `bin/herdr-ask`) | When an agent needs several answers at once, it writes a questions sheet (`herdr-ask --spec`) and opens it with `herdr-ask <file>`. Answer types: text, one choice, several choices, file, image, link; every question also takes notes and attachments. Recommended options come pre-selected. |
 | **Council** (`bin/herdr-council`, `council/`) | A debate among helper agents, chaired by your main agent (`herdr-council guide`). Seats are a method (how to think, with obligations) plus a lens (what to look at, which inputs). Round 1 is blind; later rounds are anonymous cross-examination; the chair writes a decision memo with a minority report, opened in the Plan view. An auditor on another model scores the debate and proposes library changes. Design and evidence: `docs/council/`. |
-| **Restart or bring back agents** (`mods/restart-agents`, `bin/herdr-restart-agents`, `bin/herdr-resume`) | A palette command. **Restart** exits idle Claude agents and resumes the same conversations, so they pick up new instructions and hooks. **Bring back**: after a reboot, Herdr's terminals come back as plain shells; this resumes each one's Claude conversation (recorded by a Claude hook) and reruns remembered commands (`herdr-resume remember <terminal>`). |
+| **Restart or bring back agents** (`mods/restart-agents`, `bin/herdr-restart-agents`, `bin/herdr-resume`) | A palette command. **Restart** exits idle agents (Claude Code, Codex) and resumes the same conversations, so they pick up new instructions and hooks. **Bring back**: after a reboot, Herdr's terminals come back as plain shells; this resumes each one's conversation (recorded by the agents' session hooks) and reruns remembered commands (`herdr-resume remember <terminal>`). |
+| **Agent adapter** (`lib/agents.sh`) | The one place that knows how each agent is started, resumed and found (Claude Code, Codex). The scripts above and the council ask it in neutral terms; adding an agent means adding a section there. |
 | **Instructions for every agent** (`agents/herdr.md`, `bin/agents-md`) | One file, `~/.agents/AGENTS.md`, read by every agent: Claude Code imports it from `~/.claude/CLAUDE.md`, Codex reads it through `~/.codex/AGENTS.md` (a link). Setups own blocks in it (this one: use Herdr helpers rather than invisible subagents, run slow things in hc terminals, open plans and test sheets in the views); the rest is yours. `agents-md sync` refreshes the blocks after a `git pull`. Codex also reads a project's `CLAUDE.md` when it has no `AGENTS.md`. |
 
 ## Install
@@ -37,7 +38,7 @@ from `agents/herdr.md`. After a `git pull`, run `agents-md sync` (or `./install.
 It adds its Claude Code hooks to `~/.claude/settings.json` if they aren't there,
 leaving other settings alone.
 
-Then restart Claude sessions (palette: **Restart or bring back Claude agents**).
+Then restart agent sessions (palette: **Restart or bring back coding agents**). Codex asks you to trust its new hooks once (`/hooks`).
 
 ## Notes
 
