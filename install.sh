@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh [--dry-run]: set up this Herdr + Claude Code setup on this machine.
+# install.sh [--dry-run]: set up this Herdr setup for coding agents (Claude Code, Codex) on this machine.
 #
 # Links everything from this repo (wherever it was cloned) into fixed places, so
 # `git pull` updates it in place; run it again after moving the repo. Safe to
@@ -9,8 +9,9 @@
 #   bin/*            -> ~/.local/bin/
 #   hooks/*          -> ~/.claude/hooks/
 #   mods/<name>/     -> ~/.config/herdr-app/mods/<name>   ($HERDR_APP_HOME if set)
-#   claude/herdr.md  -> ~/.claude/herdr.md, imported from ~/.claude/CLAUDE.md
-#                       with one line (@~/.claude/herdr.md) between herdr markers
+#   agents/herdr.md  -> the herdr block of ~/.agents/AGENTS.md, the instructions
+#                       every agent reads (bin/agents-md: Claude Code imports the
+#                       file from ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md links to it)
 #   Claude Code hooks added to ~/.claude/settings.json if missing (others kept)
 #
 # Works with the bash that ships with macOS (3.2). Needs jq.
@@ -49,9 +50,9 @@ say "Herdr setup from $repo"
 for tool in jq; do
   command -v "$tool" >/dev/null 2>&1 || { say "Missing: $tool (macOS: brew install $tool; Ubuntu: sudo apt install $tool)"; exit 1; }
 done
-for tool in hc claude; do
-  command -v "$tool" >/dev/null 2>&1 || say "Note: $tool isn't on PATH yet; install it before using the setup."
-done
+command -v hc >/dev/null 2>&1 || say "Note: hc isn't on PATH yet; install Herdr before using the setup."
+command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 \
+  || say "Note: no coding agent on PATH yet (claude, codex); install one before using the setup."
 command -v herdr-app >/dev/null 2>&1 || say "Note: no herdr-app here (a server?): the Plan, Ask, Test and Council views won't open on this machine; the commands, helpers and hooks still work."
 
 say "Commands"
@@ -60,35 +61,18 @@ say "Claude Code hooks"
 for f in "$repo"/hooks/*; do link "$f" "$HOME/.claude/hooks/$(basename -- "$f")"; done
 say "Herdr views"
 for d in "$repo"/mods/*/; do d=${d%/}; link "$d" "$apphome/mods/$(basename -- "$d")"; done
-say "Instructions for Claude"
-link "$repo/claude/herdr.md" "$HOME/.claude/herdr.md"
-
-# CLAUDE.md: the herdr block holds only the import line.
-claude_md="$HOME/.claude/CLAUDE.md"
-block=$'# >>> herdr >>>\n@~/.claude/herdr.md\n# <<< herdr <<<'
-if [ -f "$claude_md" ] && grep -q '^# >>> herdr >>>$' "$claude_md"; then
-  current=$(awk '/^# >>> herdr >>>$/{on=1} on{print} /^# <<< herdr <<<$/{on=0}' "$claude_md")
-  if [ "$current" != "$block" ]; then
-    if [ $dry -eq 1 ]; then say "  would: replace the herdr block in ~/.claude/CLAUDE.md with the import line"
-    else
-      mkdir -p "$backup/.claude" && cp -p "$claude_md" "$backup/.claude/CLAUDE.md"
-      awk -v block="$block" '
-        /^# >>> herdr >>>$/ { print block; skip = 1; next }
-        skip && /^# <<< herdr <<<$/ { skip = 0; next }
-        !skip { print }' "$claude_md" > "$claude_md.tmp" && mv "$claude_md.tmp" "$claude_md"
-      say "  ~/.claude/CLAUDE.md: herdr block now imports ~/.claude/herdr.md (old copy backed up)"
-    fi
-    changed=1
-  fi
+say "Instructions for every agent (~/.agents/AGENTS.md: Claude Code imports it, Codex links to it)"
+agents_md="$repo/bin/agents-md"
+if [ $dry -eq 1 ]; then
+  "$agents_md" --dry-run init | sed 's/^/  /'
+  "$agents_md" --dry-run add herdr "$repo/agents/herdr.md" | sed 's/^/  /'
 else
-  if [ $dry -eq 1 ]; then say "  would: add the herdr import block to ~/.claude/CLAUDE.md"
-  else
-    mkdir -p "$HOME/.claude"
-    { [ -s "$claude_md" ] && printf '\n'; printf '%s\n' "$block"; } >> "$claude_md"
-    say "  ~/.claude/CLAUDE.md: added the herdr import block"
-  fi
-  changed=1
+  out=$({ "$agents_md" init && "$agents_md" add herdr "$repo/agents/herdr.md"; } 2>&1) || { say "$out"; exit 1; }
+  say "$out" | sed 's/^/  /'
+  printf '%s\n' "$out" | grep -qv 'is up to date' && changed=1
 fi
+# Older installs imported ~/.claude/herdr.md; the text now lives in the herdr block.
+if [ -L "$HOME/.claude/herdr.md" ]; then do_ rm -- "$HOME/.claude/herdr.md"; [ $dry -eq 1 ] || say "  removed the old link ~/.claude/herdr.md"; changed=1; fi
 
 # settings.json: add our hooks unless a hook already runs them.
 settings="$HOME/.claude/settings.json"

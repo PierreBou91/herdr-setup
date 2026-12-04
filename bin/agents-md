@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# agents-md: one instructions file for every coding agent on this machine.
+#
+# ~/.agents/AGENTS.md holds the instructions every agent reads, whatever the
+# program: Claude Code imports it from ~/.claude/CLAUDE.md (one line,
+# @~/.agents/AGENTS.md); Codex reads it through ~/.codex/AGENTS.md, a link to it.
+# Text between "# >>> <name> >>>" and "# <<< <name> <<<" is a block owned by
+# a setup (herdr, ai-memory...): its source is ~/.agents/blocks/<name>.md
+# (usually a link into that setup's repo), copied in by `sync`. Codex can't
+# import files, so the text is copied, and `sync` refreshes it after a pull.
+# Everything outside the blocks is yours: edit it freely.
+#
+#   agents-md add <name> <file>   make <file> the source of block <name>, then sync
+#   agents-md init                move ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md
+#                                 content into ~/.agents/AGENTS.md (backed up) and
+#                                 point both agents at it; then sync. Safe to rerun.
+#   agents-md sync [--quiet]      refresh the blocks from their sources (hooks use
+#                                 --quiet: no output, always exits 0)
+#   agents-md check               exit 1 and say which blocks are out of date
+#   --dry-run (before the command) shows what would change.
+# AGENTS_HOME picks another folder than ~/.agents. Bash 3.2 and BSD tools.
+set -uo pipefail
+
+dry=0
+[ "${1:-}" = "--dry-run" ] && { dry=1; shift; }
+home=${AGENTS_HOME:-$HOME/.agents}
+md="$home/AGENTS.md"
+blocks="$home/blocks"
+claude_md="$HOME/.claude/CLAUDE.md"
+codex_home=${CODEX_HOME:-$HOME/.codex}
+import_line="@${md/#"$HOME"/\~}"
+backup="$HOME/.cache/agents-md/backup-$(date +%Y%m%d-%H%M%S)"
+
+say() { [ "${quiet:-0}" -eq 1 ] || printf '%s\n' "$*"; }
+die() { printf 'agents-md: %s\n' "$*" >&2; exit 1; }
+tilde() { printf '%s' "${1/#"$HOME"/\~}"; }
+save() {   # save <file>: copy it to the backup folder once
+  local rel=${1#"$HOME"/}
+  [ -e "$backup/$rel" ] && return 0
+  mkdir -p "$(dirname -- "$backup/$rel")" && cp -pP "$1" "$backup/$rel"
+}
+
+# The file with every block refreshed from its source, and missing blocks appended.
+assemble() {
+  local f out name src
+  out=$(awk -v dir="$blocks" '
+    function emit(src,  l) { while ((getline l < src) > 0) print l; close(src) }
+    /^# >>> [A-Za-z0-9._-]+ >>>$/ {
+      print; name = $3; src = dir "/" name ".md"; seen[name] = 1
+      if ((getline probe < src) >= 0) { close(src); skip = 1; emit(src) } else skip = 0
+      next
+    }
+    /^# <<< [A-Za-z0-9._-]+ <<<$/ { skip = 0; print; next }
+    !skip { print }
+    END { for (n in seen) print n > "/dev/stderr" }' "$md" 2>"$md.seen.$$")
+  printf '%s\n' "$out"
+  for f in "$blocks"/*.md; do
+    [ -e "$f" ] || continue
+    name=$(basename -- "$f" .md)
+    grep -qxF "$name" "$md.seen.$$" && continue
+    printf '\n# >>> %s >>>\n' "$name"; cat -- "$f"; printf '# <<< %s <<<\n' "$name"
+  done
+  rm -f "$md.seen.$$"
+}
+
+cmd_sync() {
+  [ -f "$md" ] || { say "No $(tilde "$md") yet: run agents-md init."; return 0; }
+  local new; new=$(assemble) || return 1
+  if [ "$new" = "$(cat "$md")" ]; then say "$(tilde "$md") is up to date."; return 0; fi
+  if [ $dry -eq 1 ]; then say "would refresh the blocks in $(tilde "$md")"; return 0; fi
+  printf '%s\n' "$new" > "$md.tmp.$$" && mv -- "$md.tmp.$$" "$md"
+  say "Refreshed the blocks in $(tilde "$md")."
+}
+
+cmd_check() {
+  [ -f "$md" ] || die "no $(tilde "$md")"
+  local stale="" f name
+  for f in "$blocks"/*.md; do
+    [ -e "$f" ] || continue
+    name=$(basename -- "$f" .md)
+    [ "$(awk -v n="$name" '$0 == "# >>> " n " >>>" {on=1; next} $0 == "# <<< " n " <<<" {on=0} on' "$md")" = "$(cat -- "$f")" ] \
+      || stale="$stale $name"
+  done
+  [ -z "$stale" ] && { echo "All blocks match their sources."; return 0; }
+  echo "Out of date:$stale (run agents-md sync)"; return 1
+}
+
+cmd_add() {
+  local name=${1:-} src=${2:-}
+  [ -n "$name" ] && [ -n "$src" ] || die "usage: agents-md add <name> <file>"
+  case "$name" in *[!A-Za-z0-9._-]*) die "block names use letters, digits, . _ -" ;; esac
+  [ -f "$src" ] || die "no such file: $src"
+  src=$(cd -- "$(dirname -- "$src")" && pwd -P)/$(basename -- "$src")
+  if [ "$(readlink "$blocks/$name.md" 2>/dev/null)" != "$src" ]; then
+    if [ $dry -eq 1 ]; then say "would link $(tilde "$blocks/$name.md") -> $(tilde "$src")"
+    else mkdir -p "$blocks" && ln -sfn "$src" "$blocks/$name.md" && say "Block $name: source $(tilde "$src")"; fi
+  fi
+  cmd_sync
+}
+
+# Content of a file minus our own import line and the comment above it.
+foreign() { grep -vxF -e "$import_line" -e "$claude_header" -- "$1" 2>/dev/null || true; }
+claude_header="# Instructions for every coding agent live in ${md/#"$HOME"/\~} (edit them there)."
+
+cmd_init() {
+  if [ $dry -eq 0 ]; then mkdir -p "$home" "$blocks" || die "can't create $(tilde "$home")"; fi
+  [ -f "$md" ] || {
+    if [ $dry -eq 1 ]; then say "would create $(tilde "$md")"
+    else printf '%s\n' "# Instructions for every coding agent on this machine (Claude Code, Codex...)." \
+      "# Blocks between >>> markers are written by setups (agents-md sync); edit the rest freely." > "$md"
+      say "Created $(tilde "$md")."; fi
+  }
+  # Claude Code: CLAUDE.md becomes the import; what it held moves here.
+  if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
+    if [ -f "$claude_md" ] && grep -qxF "$import_line" "$claude_md" && [ -z "$(foreign "$claude_md" | tr -d '[:space:]')" ]; then
+      :
+    elif [ $dry -eq 1 ]; then say "would move ~/.claude/CLAUDE.md's content into $(tilde "$md") and make it import it"
+    else
+      if [ -f "$claude_md" ]; then
+        save "$claude_md"
+        merge_into_md "$claude_md"
+      fi
+      mkdir -p "$HOME/.claude"
+      printf '%s\n%s\n' "$claude_header" "$import_line" > "$claude_md"
+      say "~/.claude/CLAUDE.md now imports $(tilde "$md")."
+    fi
+  fi
+  # Codex: ~/.codex/AGENTS.md becomes a link to it; what it held moves here.
+  if [ -d "$codex_home" ] || command -v codex >/dev/null 2>&1; then
+    local cmd="$codex_home/AGENTS.md"
+    if [ -L "$cmd" ] && [ "$(readlink "$cmd")" = "$md" ]; then :
+    elif [ $dry -eq 1 ]; then say "would link $(tilde "$cmd") to $(tilde "$md")"
+    else
+      if [ -e "$cmd" ] || [ -L "$cmd" ]; then save "$cmd"; [ -L "$cmd" ] || merge_into_md "$cmd"; rm -f -- "$cmd"; fi
+      mkdir -p "$codex_home" && ln -s "$md" "$cmd" && say "$(tilde "$cmd") now links to $(tilde "$md")."
+    fi
+    codex_fallback
+  fi
+  cmd_sync
+  [ -d "$backup" ] && say "Previous files: $(tilde "$backup")"
+  return 0
+}
+
+# Append a file's content to AGENTS.md, minus blocks AGENTS.md already has and
+# minus our import line. A block that is only an @import (the old herdr block)
+# becomes an empty block for sync to fill.
+merge_into_md() {
+  local have; have=$(grep -E '^# >>> [A-Za-z0-9._-]+ >>>$' "$md" | awk '{print $3}')
+  HAVE="$have" awk -v imp="$import_line" -v hdr="$claude_header" '
+    BEGIN { n = split(ENVIRON["HAVE"], h, "\n"); for (i = 1; i <= n; i++) if (h[i] != "") got[h[i]] = 1 }
+    $0 == imp || $0 == hdr { next }
+    /^# >>> [A-Za-z0-9._-]+ >>>$/ { name = $3; if (name in got) { drop = 1; next } print; inblk = 1; next }
+    /^# <<< [A-Za-z0-9._-]+ <<<$/ { if (drop) { drop = 0; next } inblk = 0; print; next }
+    drop { next }
+    inblk && /^@/ { next }
+    { print }' "$1" > "$md.add.$$"
+  if [ -n "$(tr -d '[:space:]' < "$md.add.$$")" ]; then
+    save "$md"
+    { cat -- "$md"; printf '\n'; cat -- "$md.add.$$"; } | cat -s > "$md.tmp.$$" && mv -- "$md.tmp.$$" "$md"
+    say "Moved the content of $(tilde "$1") into $(tilde "$md")."
+  fi
+  rm -f -- "$md.add.$$"
+}
+
+# Codex reads a project's CLAUDE.md when it has no AGENTS.md.
+codex_fallback() {
+  local cfg="$codex_home/config.toml"
+  grep -qE '^[[:space:]]*project_doc_fallback_filenames[[:space:]]*=' "$cfg" 2>/dev/null && return 0
+  if [ $dry -eq 1 ]; then say "would make Codex read CLAUDE.md where a project has no AGENTS.md"; return 0; fi
+  [ -f "$cfg" ] && save "$cfg"
+  { printf '%s\n' '# Read a project'"'"'s CLAUDE.md when it has no AGENTS.md (agents-md).' \
+      'project_doc_fallback_filenames = ["CLAUDE.md"]' ''
+    [ -f "$cfg" ] && cat -- "$cfg"; } > "$cfg.tmp.$$" && mv -- "$cfg.tmp.$$" "$cfg"
+  say "Codex now reads a project's CLAUDE.md when it has no AGENTS.md."
+}
+
+case "${1:-}" in
+  add) shift; cmd_add "$@" ;;
+  init) cmd_init ;;
+  sync) quiet=0; [ "${2:-}" = "--quiet" ] && quiet=1
+        if [ $quiet -eq 1 ]; then cmd_sync >/dev/null 2>&1; exit 0; fi; cmd_sync ;;
+  check) cmd_check ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; [ -n "${1:-}" ] && exit 1 ;;
+esac
