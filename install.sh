@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh [--dry-run]: set up this Herdr setup for coding agents (Claude Code, Codex) on this machine.
+# install.sh [--dry-run] [--statusline]: set up this Herdr setup for coding agents (Claude Code, Codex) on this machine.
 #
 # Links everything from this repo (wherever it was cloned) into fixed places, so
 # `git pull` updates it in place; run it again after moving the repo. Safe to
@@ -14,12 +14,21 @@
 #                       file from ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md links to it)
 #   agents' hooks added if missing (others kept): Claude Code ~/.claude/settings.json
 #   (plan view, bring back after reboot), Codex ~/.codex/hooks.json (bring back)
+#   usage/systemd/*  -> ~/.config/systemd/user/ (Linux): the usage timer, enabled if it isn't
+#   --statusline     also make `herdr-usage statusline` Claude Code's status line
+#                    (it saves Claude's limits for the usage pane); only if none is set
 #
 # Works with the bash that ships with macOS (3.2). Needs jq.
 set -euo pipefail
 
-dry=0
-[ "${1:-}" = "--dry-run" ] && dry=1
+dry=0 statusline=0
+for arg in "$@"; do
+  case $arg in
+    --dry-run) dry=1 ;;
+    --statusline) statusline=1 ;;
+    *) printf 'usage: install.sh [--dry-run] [--statusline]\n' >&2; exit 2 ;;
+  esac
+done
 
 repo=$(cd -- "$(dirname -- "$0")" && pwd -P)
 apphome=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
@@ -107,6 +116,42 @@ if [ -d "$codex_home" ] || command -v codex >/dev/null 2>&1; then
   say "Codex hooks (trust new ones once: /hooks in Codex)"
   add_hook "$codex_home/hooks.json" SessionStart "" "$resume_hook" herdr-resume
   add_hook "$codex_home/hooks.json" SessionEnd "" "$resume_hook" herdr-resume
+fi
+
+# Usage counting (bin/herdr-usage): a systemd user timer every 10 minutes keeps
+# the history even when the usage pane is closed. Linux only for now.
+if [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 \
+   && systemctl --user show-environment >/dev/null 2>&1; then
+  say "Usage timer (herdr-usage, every 10 minutes)"
+  units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  before=$changed; changed=0
+  for f in "$repo"/usage/systemd/*; do link "$f" "$units/$(basename -- "$f")"; done
+  relinked=$changed; [ $before -eq 1 ] && changed=1
+  stale=$(systemctl --user show herdr-usage.service herdr-usage.timer -p NeedDaemonReload --value 2>/dev/null | grep -c yes || true)
+  if [ $relinked -eq 1 ] || [ "${stale:-0}" != 0 ] || ! systemctl --user is-enabled herdr-usage.timer >/dev/null 2>&1 \
+     || ! systemctl --user is-active herdr-usage.timer >/dev/null 2>&1; then
+    do_ systemctl --user daemon-reload
+    do_ systemctl --user enable --now herdr-usage.timer
+    [ $dry -eq 1 ] || say "  enabled herdr-usage.timer"
+    changed=1
+  fi
+fi
+if [ $statusline -eq 1 ]; then
+  say "Claude Code status line (herdr-usage statusline)"
+  settings="$HOME/.claude/settings.json"
+  [ -f "$settings" ] || [ $dry -eq 1 ] || { mkdir -p "$(dirname -- "$settings")"; printf '{}\n' > "$settings"; }
+  current=$(jq -r '.statusLine.command // empty' "$settings" 2>/dev/null || true)
+  if [ -n "$current" ]; then
+    case $current in *herdr-usage*) ;; *) say "  left alone: a status line is already set ($current)" ;; esac
+  elif [ $dry -eq 1 ]; then say "  would: set statusLine in ~/.claude/settings.json"; changed=1
+  else
+    rel=${settings#"$HOME"/}
+    mkdir -p "$(dirname -- "$backup/$rel")"; [ -f "$backup/$rel" ] || cp -p "$settings" "$backup/$rel"
+    jq '.statusLine = {type: "command", command: "\"$HOME/.local/bin/herdr-usage\" statusline"}' "$settings" \
+      > "$settings.tmp" && mv "$settings.tmp" "$settings"
+    say "  ~/$rel: statusLine set"
+    changed=1
+  fi
 fi
 
 case ":$PATH:" in

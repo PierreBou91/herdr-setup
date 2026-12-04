@@ -1,0 +1,15 @@
+# herdr-usage: count coding-agent usage into ~/.local/state/herdr-usage/usage.db
+# (and pull the machines listed in ~/.local/state/herdr-usage/sync). Started by
+# herdr-usage.timer. Light: lowest CPU and I/O priority, reads transcripts only.
+[Unit]
+Description=Count coding-agent usage (herdr-usage)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Optional overrides when the agents keep their files elsewhere, one VAR=value
+# per line: CLAUDE_CONFIG_DIR, CODEX_HOME, HERDR_USAGE_STATE, XDG_STATE_HOME.
+EnvironmentFile=-%h/.config/herdr-usage/env
+ExecStart=%h/.local/bin/herdr-usage cron

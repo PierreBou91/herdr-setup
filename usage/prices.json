@@ -1,0 +1,57 @@
+{
+  "as_of": "2026-12-04",
+  "currency": "USD",
+  "unit": "per million tokens",
+  "note": "Standard global API list prices. Used for estimates only: a subscription is not billed this way. Models missing here are shown as unpriced, never as $0.",
+  "sources": [
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://developers.openai.com/api/docs/pricing",
+    "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+    "https://developers.openai.com/api/docs/guides/prompt-caching"
+  ],
+  "fields": {
+    "input": "uncached input",
+    "cache_write_short": "Claude: 5-minute cache write; Codex: 30-minute cache write (assumed for Codex's cache_write_input_tokens)",
+    "cache_write_long": "Claude: 1-hour cache write; Codex: 12-hour cache write",
+    "cache_read": "cache hit",
+    "output": "output, thinking/reasoning included"
+  },
+  "claude": {
+    "us_inference_multiplier": 1.1,
+    "web_search_per_1000": 10
+  },
+  "models": {
+    "claude-fable-5-2": {
+      "agent": "claude", "label": "Fable 5.2",
+      "input": 8, "cache_write_short": 10, "cache_write_long": 16, "cache_read": 0.20, "output": 40,
+      "fast": { "input": 16, "cache_write_short": 20, "cache_write_long": 32, "cache_read": 0.40, "output": 80,
+                "note": "fast-mode cache rates assumed to scale like input" }
+    },
+    "claude-opus-5-5": {
+      "agent": "claude", "label": "Opus 5.5",
+      "input": 4, "cache_write_short": 5, "cache_write_long": 8, "cache_read": 0.20, "output": 20,
+      "fast": { "input": 8, "cache_write_short": 10, "cache_write_long": 16, "cache_read": 0.40, "output": 40,
+                "note": "fast-mode cache rates assumed to scale like input" }
+    },
+    "claude-opus-4-8": {
+      "agent": "claude", "label": "Opus 4.8",
+      "input": 5, "cache_write_short": 6.25, "cache_write_long": 10, "cache_read": 0.50, "output": 25
+    },
+    "claude-sonnet-5-5": {
+      "agent": "claude", "label": "Sonnet 5.5",
+      "input": 2, "cache_write_short": 2.5, "cache_write_long": 4, "cache_read": 0.10, "output": 10
+    },
+    "claude-haiku-5-5": {
+      "agent": "claude", "label": "Haiku 5.5",
+      "input": 0.10, "cache_write_short": 0.125, "cache_write_long": 0.20, "cache_read": 0.01, "output": 0.50,
+      "long": { "above": 100000, "input": 0.50, "cache_write_short": 0.625, "cache_write_long": 1.0, "cache_read": 0.05, "output": 2.50,
+                "note": "a request whose whole prompt (input + cache reads + cache writes) exceeds 100k tokens" }
+    },
+    "gpt-6.2-sol": {
+      "agent": "codex", "label": "GPT-6.2 Sol",
+      "input": 2, "cache_write_short": 2.50, "cache_write_long": 5, "cache_read": 0.10, "output": 10,
+      "long": { "above": 272000, "input": 4, "cache_write_short": 5, "cache_write_long": 10, "cache_read": 0.20, "output": 15,
+                "note": "a request whose input exceeds 272k tokens" }
+    }
+  }
+}

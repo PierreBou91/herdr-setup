@@ -1,0 +1,1141 @@
+#!/usr/bin/env python3
+"""herdr-usage: what coding agents (Claude Code, Codex) used, and what it would
+have cost at API list prices. Counts transcripts into a SQLite database that
+keeps history after the agents delete their transcripts.
+
+  herdr-usage update                   read new transcript bytes into the database
+  herdr-usage summary [options]        JSON for the usage pane (see --help)
+  herdr-usage export --since SEQ       this machine's rows changed after SEQ (JSON lines)
+  herdr-usage import --machine NAME    read an export from stdin, tag its rows NAME
+  herdr-usage sync MACHINE             pull MACHINE's new rows through `hc exec --on`
+  herdr-usage cron                     the timer's job: update, then sync the machines
+                                       listed one per line in <state>/sync
+  herdr-usage statusline               Claude Code status line: saves its JSON, prints a line
+  herdr-usage reprice                  recompute every cost from usage/prices.json
+
+Data: $HERDR_USAGE_STATE (default ~/.local/state/herdr-usage)/usage.db.
+Every $ figure is an estimate at API list prices, never a bill.
+Python 3 standard library only.
+"""
+
+import argparse
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("HERDR_USAGE_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "herdr-usage")
+DB_PATH = os.path.join(STATE, "usage.db")
+CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+RESUME_STATE = os.environ.get("HERDR_RESUME_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "herdr-resume")
+STATUS_DIR = os.path.join(STATE, "claude-status")
+SESSIONS_LOG = os.path.join(STATE, "sessions.jsonl")
+HERE = os.path.dirname(os.path.realpath(__file__))
+PRICES_PATH = os.environ.get("HERDR_USAGE_PRICES") or os.path.join(HERE, "..", "usage", "prices.json")
+PLAN_USD = 200  # Claude Ultra, per month
+
+SCHEMA_VERSION = "1"
+TOKEN_FIELDS = ("input", "cache_read", "cache_w_short", "cache_w_long", "output", "reasoning", "web_search")
+COST_FIELDS = ("c_input", "c_cache_read", "c_cache_w_short", "c_cache_w_long", "c_output", "c_other")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS responses (
+  machine TEXT NOT NULL,            -- '' = this machine; imported rows carry the source's name
+  agent   TEXT NOT NULL,            -- claude | codex
+  rid     TEXT NOT NULL,            -- claude: message.id/requestId; codex: response_id (or tc:... for old files)
+  ts      INTEGER NOT NULL,         -- unix seconds
+  session TEXT NOT NULL,            -- claude sessionId (subagents keep the parent's); codex session id
+  sub     TEXT,                     -- subagent (claude agentId) or codex sub-thread; NULL for the main agent
+  model   TEXT NOT NULL,
+  cwd     TEXT,
+  project TEXT,
+  input INTEGER NOT NULL DEFAULT 0, -- uncached input
+  cache_read INTEGER NOT NULL DEFAULT 0,
+  cache_w_short INTEGER NOT NULL DEFAULT 0,  -- claude 5m / codex 30m cache writes
+  cache_w_long INTEGER NOT NULL DEFAULT 0,   -- claude 1h / codex 12h cache writes
+  output INTEGER NOT NULL DEFAULT 0,         -- includes thinking/reasoning
+  reasoning INTEGER NOT NULL DEFAULT 0,      -- part of output, never added to it
+  web_search INTEGER NOT NULL DEFAULT 0,
+  speed TEXT, geo TEXT,
+  cost REAL,                        -- NULL = unpriced
+  c_input REAL, c_cache_read REAL, c_cache_w_short REAL, c_cache_w_long REAL, c_output REAL, c_other REAL,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY (machine, agent, rid)
+);
+CREATE INDEX IF NOT EXISTS responses_ts ON responses(ts);
+CREATE INDEX IF NOT EXISTS responses_session ON responses(machine, session);
+CREATE INDEX IF NOT EXISTS responses_seq ON responses(seq);
+CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, ident TEXT, offset INTEGER, state TEXT);
+CREATE TABLE IF NOT EXISTS terminals (
+  machine TEXT NOT NULL, session TEXT NOT NULL, terminal TEXT NOT NULL, at INTEGER NOT NULL,
+  agent TEXT, space TEXT, tab TEXT, parent TEXT, cwd TEXT, host TEXT,
+  PRIMARY KEY (machine, session, terminal, at));
+CREATE TABLE IF NOT EXISTS limits (
+  machine TEXT NOT NULL, agent TEXT NOT NULL, win TEXT NOT NULL,
+  used REAL, resets_at INTEGER, plan TEXT, seen_at INTEGER,
+  PRIMARY KEY (machine, agent, win));
+CREATE TABLE IF NOT EXISTS ctx (                 -- latest context size per Codex session
+  machine TEXT NOT NULL, session TEXT NOT NULL, used INTEGER, window INTEGER, at INTEGER,
+  PRIMARY KEY (machine, session));
+CREATE TABLE IF NOT EXISTS tombstones (          -- rows deleted here, so syncs delete them too
+  machine TEXT NOT NULL, agent TEXT NOT NULL, rid TEXT NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY (machine, agent, rid));
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+CODEX_PARSER = "2"  # bump to reread Codex rollouts when their accounting changes
+
+
+# ---------------------------------------------------------------- database
+
+def connect():
+    os.makedirs(STATE, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.executescript(SCHEMA)
+    if get_meta(db, "schema") is None:
+        set_meta(db, "schema", SCHEMA_VERSION)
+    if get_meta(db, "db_id") is None:  # tells syncing machines when this database was rebuilt
+        set_meta(db, "db_id", os.urandom(8).hex())
+    if get_meta(db, "codex_parser") != CODEX_PARSER:
+        # Reread rollouts from the start; rows are keyed by response, so nothing doubles.
+        db.execute("DELETE FROM files WHERE path LIKE '%rollout-%'")
+        set_meta(db, "codex_parser", CODEX_PARSER)
+    db.commit()
+    return db
+
+
+def get_meta(db, key, default=None):
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(db, key, value):
+    db.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, str(value)))
+
+
+class Lock:
+    """One writer at a time: the pane and the timer wait for each other."""
+
+    def __init__(self, name=".lock"):
+        self.name = name
+
+    def __enter__(self):
+        os.makedirs(STATE, exist_ok=True)
+        self.f = open(os.path.join(STATE, self.name), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------------------------------------------------------------- prices
+
+_prices = None
+
+
+def prices():
+    global _prices
+    if _prices is None:
+        try:
+            with open(PRICES_PATH, "rb") as f:
+                raw = f.read()
+            _prices = json.loads(raw)
+            _prices["_hash"] = hashlib.sha1(raw).hexdigest()
+        except (OSError, ValueError) as e:
+            print(f"herdr-usage: cannot read prices ({PRICES_PATH}): {e}", file=sys.stderr)
+            _prices = {"models": {}, "_hash": "none", "as_of": None}
+    return _prices
+
+
+def norm_model(m):
+    """claude-opus-5-5-20261001[1m] -> claude-opus-5-5."""
+    m = (m or "").strip().lower()
+    m = re.sub(r"\[.*?\]$", "", m)
+    m = re.sub(r"-\d{8}$", "", m)
+    return m or "unknown"
+
+
+def model_label(m):
+    p = prices()["models"].get(m)
+    if p and p.get("label"):
+        return p["label"]
+    if m.startswith("claude-"):
+        parts = m[7:].split("-")
+        if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
+            return f"{parts[0].capitalize()} {parts[-2]}.{parts[-1]}"
+    if m.startswith("gpt-"):  # gpt-6.2-sol -> GPT-6.2 Sol
+        version, *rest = m[4:].split("-")
+        return " ".join(["GPT-" + version] + [w.capitalize() for w in rest])
+    return m
+
+
+def price_row(r):
+    """Per-field costs of one response, or None if the model has no price."""
+    pm = prices()["models"].get(r["model"])
+    if not pm:
+        return None
+    rate = dict(pm)
+    prompt = r["input"] + r["cache_read"] + r["cache_w_short"] + r["cache_w_long"]
+    if pm.get("long") and prompt > pm["long"].get("above", float("inf")):
+        rate.update({k: v for k, v in pm["long"].items() if isinstance(v, (int, float)) and k != "above"})
+    if r.get("speed") == "fast" and pm.get("fast"):
+        rate.update({k: v for k, v in pm["fast"].items() if isinstance(v, (int, float))})
+    mult = 1.0
+    if r["agent"] == "claude" and (r.get("geo") or "") == "us":
+        mult = prices().get("claude", {}).get("us_inference_multiplier", 1.0)
+    c = {
+        "c_input": r["input"] * rate["input"] / 1e6 * mult,
+        "c_cache_read": r["cache_read"] * rate["cache_read"] / 1e6 * mult,
+        "c_cache_w_short": r["cache_w_short"] * rate["cache_write_short"] / 1e6 * mult,
+        "c_cache_w_long": r["cache_w_long"] * rate["cache_write_long"] / 1e6 * mult,
+        "c_output": r["output"] * rate["output"] / 1e6 * mult,
+        "c_other": 0.0,
+    }
+    if r["agent"] == "claude" and r.get("web_search"):
+        c["c_other"] = r["web_search"] * prices().get("claude", {}).get("web_search_per_1000", 0) / 1000
+    c["cost"] = sum(c.values())
+    return c
+
+
+# ---------------------------------------------------------------- projects
+
+_projects = {}
+
+
+def project_of(cwd):
+    """Repository name for a working folder: the git root's name; worktrees
+    under ~/.herdr/worktrees/<repo>/... count as <repo>."""
+    if not cwd:
+        return "unknown"
+    if cwd in _projects:
+        return _projects[cwd]
+    m = re.search(r"/\.herdr/worktrees/([^/]+)", cwd)
+    if m:
+        name = m.group(1)
+    else:
+        name = None
+        p = cwd.rstrip("/") or "/"
+        while p not in ("", "/") and p != HOME:
+            if os.path.exists(os.path.join(p, ".git")):
+                name = os.path.basename(p)
+                break
+            p = os.path.dirname(p)
+        if name is None:
+            name = "~" if cwd.rstrip("/") == HOME else os.path.basename(cwd.rstrip("/")) or cwd
+    _projects[cwd] = name
+    return name
+
+
+# ---------------------------------------------------------------- reading transcripts
+
+def iso_ts(s):
+    try:
+        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp())
+    except (ValueError, TypeError):
+        return None
+
+
+def read_new_lines(db, path):
+    """Yield (state, lines) for the complete lines added to `path` since the
+    last read; the caller saves the state. Rereads a file that was replaced
+    or truncated."""
+    try:
+        f = open(path, "rb")  # open first: the file can vanish (cleanup, archiving) at any time
+    except OSError:
+        return None
+    with f:
+        try:
+            st = os.fstat(f.fileno())
+            ident = f"{st.st_dev}:{st.st_ino}"
+            row = db.execute("SELECT ident, offset, state FROM files WHERE path=?", (path,)).fetchone()
+            offset, state = 0, {}
+            if row and row["ident"] == ident and row["offset"] <= st.st_size:
+                offset, state = row["offset"], json.loads(row["state"] or "{}")
+            if st.st_size == offset and row and row["ident"] == ident:
+                return None
+            f.seek(offset)
+            data = f.read()
+        except OSError:
+            return None
+    end = data.rfind(b"\n")
+    if end < 0:
+        return None  # only a half-written line so far
+    data = data[: end + 1]
+    return {"ident": ident, "offset": offset + len(data), "state": state, "lines": data.split(b"\n")}
+
+
+def save_file(db, path, r):
+    db.execute("INSERT INTO files(path,ident,offset,state) VALUES(?,?,?,?) "
+               "ON CONFLICT(path) DO UPDATE SET ident=excluded.ident, offset=excluded.offset, state=excluded.state",
+               (path, r["ident"], r["offset"], json.dumps(r["state"])))
+
+
+def parse_json(line):
+    if not line:
+        return None
+    if b"\x00" in line:
+        line = line.replace(b"\x00", b"")
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def claude_files():
+    root = os.path.join(CLAUDE_HOME, "projects")
+    out = glob.glob(os.path.join(root, "*", "*.jsonl"))
+    out += glob.glob(os.path.join(root, "*", "*", "subagents", "**", "*.jsonl"), recursive=True)
+    return out
+
+
+def codex_files():
+    out = glob.glob(os.path.join(CODEX_HOME, "sessions", "**", "rollout-*.jsonl"), recursive=True)
+    out += glob.glob(os.path.join(CODEX_HOME, "archived_sessions", "**", "rollout-*.jsonl"), recursive=True)
+    return out
+
+
+def claude_rows(lines):
+    for line in lines:
+        if b'"usage"' not in line or b"assistant" not in line:
+            continue
+        d = parse_json(line)
+        if not d or d.get("type") != "assistant":
+            continue
+        msg = d.get("message") or {}
+        u = msg.get("usage")
+        model = msg.get("model") or ""
+        if not isinstance(u, dict) or model == "<synthetic>":
+            continue
+        ts = iso_ts(d.get("timestamp"))
+        mid = msg.get("id") or d.get("uuid")
+        if ts is None or not mid or not d.get("sessionId"):
+            continue
+        cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else None
+        if cc is not None:
+            w5, w1 = int(cc.get("ephemeral_5m_input_tokens") or 0), int(cc.get("ephemeral_1h_input_tokens") or 0)
+        else:
+            w5, w1 = int(u.get("cache_creation_input_tokens") or 0), 0
+        details = u.get("output_tokens_details") or {}
+        stu = u.get("server_tool_use") or {}
+        yield {
+            "agent": "claude", "rid": f"{mid}/{d.get('requestId') or ''}", "ts": ts,
+            "session": d["sessionId"], "sub": d.get("agentId") or None,
+            "model": norm_model(model), "cwd": d.get("cwd"),
+            "input": int(u.get("input_tokens") or 0), "cache_read": int(u.get("cache_read_input_tokens") or 0),
+            "cache_w_short": w5, "cache_w_long": w1,
+            "output": int(u.get("output_tokens") or 0), "reasoning": int(details.get("thinking_tokens") or 0),
+            "web_search": int(stu.get("web_search_requests") or 0),
+            "speed": u.get("speed"), "geo": u.get("inference_geo"),
+        }
+
+
+def codex_usage(u):
+    """Codex counts cached tokens inside input_tokens: keep input uncached."""
+    raw_in = int(u.get("input_tokens") or 0)
+    cached = int(u.get("cached_input_tokens") or 0)
+    cw = int(u.get("cache_write_input_tokens") or 0)
+    return {
+        "input": max(0, raw_in - cached - cw), "cache_read": cached, "cache_w_short": cw, "cache_w_long": 0,
+        "output": int(u.get("output_tokens") or 0), "reasoning": int(u.get("reasoning_output_tokens") or 0),
+        "web_search": 0,
+    }
+
+
+CODEX_WINDOWS = {300: "5h", 10080: "7d"}
+
+
+CODEX_COUNTERS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                  "reasoning_output_tokens", "total_tokens")
+
+
+def codex_rows(lines, state, limits_out):
+    """One row per token_usage_record. Older Codex writes only cumulative
+    token_count totals: whatever the records haven't covered becomes a
+    fallback row (rid tc:...). state['counted'] is the cumulative total
+    covered so far by both. A fallback row that turns out to be the same
+    response as the next record is deleted ({'delete': rid})."""
+    counted = state.setdefault("counted", {})
+    for line in lines:
+        d = parse_json(line)
+        if not d:
+            continue
+        t, p = d.get("type"), d.get("payload") or {}
+        if t == "session_meta":
+            state["session"] = p.get("id") or state.get("session")
+            state["cwd"] = p.get("cwd") or state.get("cwd")
+        elif t == "turn_context":
+            if p.get("model"):
+                state["model"] = p["model"]
+            if p.get("cwd"):
+                state["cwd"] = p["cwd"]
+        elif t == "token_usage_record":
+            u = p.get("usage") or {}
+            rid = p.get("response_id")
+            ts = iso_ts(d.get("timestamp"))
+            if not rid or ts is None:
+                continue
+            raw = {k: int(u.get(k) or 0) for k in CODEX_COUNTERS}
+            pend = state.pop("pending", None)
+            if pend and pend["usage"] == raw:
+                yield {"delete": pend["rid"]}  # the fallback row was this response
+            else:
+                for k in CODEX_COUNTERS:
+                    counted[k] = counted.get(k, 0) + raw[k]
+            session = p.get("session_id") or state.get("session") or p.get("thread_id") or "unknown"
+            thread = p.get("thread_id")
+            row = {"agent": "codex", "rid": rid, "ts": ts, "session": session,
+                   "sub": thread if thread and thread != session else None,
+                   "model": norm_model(p.get("model") or state.get("model")), "cwd": state.get("cwd"),
+                   "speed": None, "geo": None}
+            row.update(codex_usage(u))
+            yield row
+        elif t == "event_msg" and p.get("type") == "token_count":
+            ts = iso_ts(d.get("timestamp"))
+            rl = p.get("rate_limits") or {}
+            for key in ("primary", "secondary"):
+                w = rl.get(key) or {}
+                win = CODEX_WINDOWS.get(w.get("window_minutes"))
+                prev = limits_out.get(("codex", win))
+                if win and ts is not None and not (prev and prev["seen_at"] > ts):
+                    limits_out[("codex", win)] = {"used": w.get("used_percent"), "resets_at": w.get("resets_at"),
+                                                  "plan": rl.get("plan_type"), "seen_at": ts}
+            info = p.get("info") or {}
+            last_u = info.get("last_token_usage") or {}
+            if info.get("model_context_window") and ts is not None and state.get("session"):
+                state.setdefault("_ctx", {})[state["session"]] = {
+                    "used": int(last_u.get("input_tokens") or 0) + int(last_u.get("output_tokens") or 0),
+                    "window": int(info["model_context_window"]), "at": ts}
+            tot = info.get("total_token_usage")
+            if not isinstance(tot, dict) or ts is None:
+                continue
+            tot = {k: int(tot.get(k) or 0) for k in CODEX_COUNTERS}
+            if tot["total_tokens"] <= counted.get("total_tokens", 0):
+                continue  # a repeat, or already covered by records
+            diff = {k: max(0, tot[k] - counted.get(k, 0)) for k in CODEX_COUNTERS}
+            counted.update(tot)
+            n = state.get("n", 0) + 1
+            state["n"] = n
+            session = state.get("session") or "unknown"
+            rid = f"tc:{session}:{n}"
+            state["pending"] = {"rid": rid, "usage": diff}
+            row = {"agent": "codex", "rid": rid, "ts": ts, "session": session, "sub": None,
+                   "model": norm_model(state.get("model")), "cwd": state.get("cwd"), "speed": None, "geo": None}
+            row.update(codex_usage(diff))
+            yield row
+
+
+# ---------------------------------------------------------------- writing rows
+
+class Writer:
+    def __init__(self, db, machine=""):
+        self.db, self.machine = db, machine
+        self.seq = int(get_meta(db, "seq", "0"))
+        self.changed = 0
+
+    def put(self, r, merge_max=True, keep_cost=False):
+        """Insert a response; a second copy keeps each token field's largest
+        value. Costs are recomputed whenever the counts change."""
+        key = (self.machine, r["agent"], r["rid"])
+        old = self.db.execute("SELECT * FROM responses WHERE machine=? AND agent=? AND rid=?", key).fetchone()
+        row = dict(r)
+        if row.get("project") is None:
+            row["project"] = project_of(row.get("cwd"))
+        if old is not None:
+            if merge_max:
+                for k in TOKEN_FIELDS:
+                    row[k] = max(int(old[k] or 0), int(row.get(k) or 0))
+            for k in ("speed", "geo", "cwd", "sub"):
+                row[k] = row.get(k) or old[k]
+            row["ts"] = min(int(old["ts"]), int(row["ts"]))
+            if all(int(old[k] or 0) == int(row.get(k) or 0) for k in TOKEN_FIELDS) and old["model"] == row["model"] \
+                    and old["speed"] == row.get("speed") and old["geo"] == row.get("geo") and not keep_cost:
+                return
+        if not keep_cost:
+            c = price_row(row)
+            for k in COST_FIELDS + ("cost",):
+                row[k] = None if c is None else c[k]
+        self.seq += 1
+        self.changed += 1
+        self.db.execute(
+            "INSERT OR REPLACE INTO responses(machine,agent,rid,ts,session,sub,model,cwd,project,"
+            "input,cache_read,cache_w_short,cache_w_long,output,reasoning,web_search,speed,geo,"
+            "cost,c_input,c_cache_read,c_cache_w_short,c_cache_w_long,c_output,c_other,seq) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self.machine, row["agent"], row["rid"], int(row["ts"]), row["session"], row.get("sub"), row["model"],
+             row.get("cwd"), row["project"],
+             *[int(row.get(k) or 0) for k in TOKEN_FIELDS], row.get("speed"), row.get("geo"),
+             row.get("cost"), *[row.get(k) for k in COST_FIELDS], self.seq))
+
+    def delete(self, agent, rid):
+        """Remove a response and leave a tombstone, so machines that synced it remove it too."""
+        cur = self.db.execute("DELETE FROM responses WHERE machine=? AND agent=? AND rid=?", (self.machine, agent, rid))
+        if cur.rowcount and self.machine == "":
+            self.seq += 1
+            self.db.execute("INSERT OR REPLACE INTO tombstones(machine,agent,rid,seq) VALUES('',?,?,?)",
+                            (agent, rid, self.seq))
+        self.changed += cur.rowcount
+
+    def done(self):
+        set_meta(self.db, "seq", self.seq)
+
+
+def put_limits(db, machine, limits):
+    for (agent, win), v in limits.items():
+        old = db.execute("SELECT seen_at FROM limits WHERE machine=? AND agent=? AND win=?",
+                         (machine, agent, win)).fetchone()
+        if old and (old[0] or 0) > (v.get("seen_at") or 0):
+            continue
+        db.execute("INSERT OR REPLACE INTO limits(machine,agent,win,used,resets_at,plan,seen_at) VALUES(?,?,?,?,?,?,?)",
+                   (machine, agent, win, v.get("used"), v.get("resets_at"), v.get("plan"), v.get("seen_at")))
+
+
+def reprice_all(db):
+    rows = db.execute("SELECT * FROM responses").fetchall()
+    for old in rows:
+        c = price_row(dict(old))
+        vals = [None] * 7 if c is None else [c["cost"]] + [c[k] for k in COST_FIELDS]
+        db.execute("UPDATE responses SET cost=?,c_input=?,c_cache_read=?,c_cache_w_short=?,c_cache_w_long=?,"
+                   "c_output=?,c_other=? WHERE machine=? AND agent=? AND rid=?",
+                   (*vals, old["machine"], old["agent"], old["rid"]))
+    set_meta(db, "prices_hash", prices()["_hash"])
+
+
+# ---------------------------------------------------------------- update
+
+def ingest_terminals(db):
+    """Session -> terminal records: the hook's log, plus herdr-resume's
+    current-session files (the same facts, for sessions started before the log)."""
+    r = read_new_lines(db, SESSIONS_LOG) if os.path.exists(SESSIONS_LOG) else None
+    if r:
+        for line in r["lines"]:
+            d = parse_json(line)
+            if d and d.get("session") and d.get("terminal"):
+                add_terminal(db, "", d)
+        save_file(db, SESSIONS_LOG, r)
+    for f in glob.glob(os.path.join(RESUME_STATE, "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if d.get("session") and d.get("terminal"):
+            where = (d.get("where") or "").split(" / ", 1)
+            add_terminal(db, "", {"session": d["session"], "terminal": d["terminal"], "at": d.get("at") or 0,
+                                  "agent": d.get("kind"), "space": where[0] or None,
+                                  "tab": where[1] if len(where) > 1 else None, "cwd": d.get("cwd"),
+                                  "parent": d.get("parent")})
+
+
+def add_terminal(db, machine, d):
+    db.execute("INSERT OR IGNORE INTO terminals(machine,session,terminal,at,agent,space,tab,parent,cwd,host) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (machine, d["session"], d["terminal"], int(d.get("at") or 0), d.get("agent"), d.get("space"),
+                d.get("tab"), d.get("parent"), d.get("cwd"), d.get("host")))
+
+
+def ingest_claude_status(db):
+    """Claude's limits, from the newest status-line snapshot."""
+    newest = None
+    for f in glob.glob(os.path.join(STATUS_DIR, "*.json")):
+        try:
+            m = os.path.getmtime(f)
+        except OSError:
+            continue
+        if newest is None or m > newest[0]:
+            newest = (m, f)
+    if not newest:
+        return
+    try:
+        with open(newest[1]) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return
+    rl = d.get("rate_limits") or {}
+    lim = {}
+    for key, win in (("five_hour", "5h"), ("seven_day", "7d")):
+        w = rl.get(key)
+        if isinstance(w, dict) and w.get("used_percentage") is not None:
+            lim[("claude", win)] = {"used": w.get("used_percentage"), "resets_at": iso_ts(w.get("resets_at"))
+                                    if isinstance(w.get("resets_at"), str) else w.get("resets_at"),
+                                    "plan": None, "seen_at": int(newest[0])}
+    put_limits(db, "", lim)
+
+
+def update(quiet=True):
+    with Lock():
+        db = connect()
+        if get_meta(db, "prices_hash") != prices()["_hash"]:
+            reprice_all(db)
+        w = Writer(db)
+        limits = {}
+        for path in claude_files():
+            r = read_new_lines(db, path)
+            if not r:
+                continue
+            for row in claude_rows(r["lines"]):
+                w.put(row)
+            save_file(db, path, r)
+        for path in codex_files():
+            r = read_new_lines(db, path)
+            if not r:
+                continue
+            for row in codex_rows(r["lines"], r["state"], limits):
+                if "delete" in row:
+                    w.delete("codex", row["delete"])
+                else:
+                    w.put(row)
+            for sess, c in r["state"].pop("_ctx", {}).items():
+                db.execute("INSERT OR REPLACE INTO ctx(machine,session,used,window,at) VALUES('',?,?,?,?)",
+                           (sess, c["used"], c["window"], c["at"]))
+            save_file(db, path, r)
+        put_limits(db, "", limits)
+        ingest_terminals(db)
+        ingest_claude_status(db)
+        w.done()
+        set_meta(db, "updated_at", int(time.time()))
+        db.commit()
+        if not quiet:
+            print(f"herdr-usage: {w.changed} responses added or changed")
+        return db
+
+
+# ---------------------------------------------------------------- summary
+
+RANGES = {"today": 0, "7d": 6, "30d": 29, "90d": 89}
+
+
+def day_start(days_back=0):
+    d = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_back)
+    return int(d.timestamp())
+
+
+def local_label():
+    return os.environ.get("HERDR_USAGE_NAME") or ("desktop" if shutil.which("herdr-app") else "this machine")
+
+
+def where_clause(a, since=None, until=None):
+    w, args = ["1=1"], []
+    if since is not None:
+        w.append("ts >= ?"); args.append(since)
+    if until is not None:
+        w.append("ts < ?"); args.append(until)
+    for col, val in (("agent", a.agent), ("model", a.model), ("project", a.project)):
+        if val:
+            w.append(f"{col} = ?"); args.append(val)
+    if a.machine:
+        w.append("machine = ?"); args.append("" if a.machine == local_label() else a.machine)
+    if a.session:
+        w.append("session = ?"); args.append(a.session)
+    return " AND ".join(w), args
+
+
+SUMS = ("COUNT(*) AS n, SUM(cost IS NULL) AS unpriced, COALESCE(SUM(cost),0) AS cost, "
+        "COALESCE(SUM(CASE WHEN sub IS NOT NULL THEN cost END),0) AS cost_sub, "
+        + ", ".join(f"COALESCE(SUM({k}),0) AS {k}" for k in TOKEN_FIELDS + COST_FIELDS))
+
+
+def tokens(r):
+    return {k: r[k] for k in TOKEN_FIELDS}
+
+
+def parts(r):
+    return {k[2:]: round(r[k], 4) for k in COST_FIELDS}
+
+
+def money(v):
+    return round(v or 0, 4)
+
+
+def group(db, where, args, col, label=None, limit=None):
+    q = f"SELECT {col} AS key, agent, {SUMS} FROM responses WHERE {where} GROUP BY {col}" \
+        + (", agent" if col == "model" else "") + " ORDER BY cost DESC"
+    out = []
+    for r in db.execute(q, args):
+        key = r["key"]
+        out.append({"key": key, "label": label(key) if label else key, "agent": r["agent"] if col in ("model", "agent") else None,
+                    "cost": money(r["cost"]), "cost_sub": money(r["cost_sub"]), "responses": r["n"],
+                    "unpriced": r["unpriced"], "tokens": tokens(r), "parts": parts(r)})
+    return out[:limit] if limit else out
+
+
+def attribute_sessions(db, sessions):
+    """Space / tab / terminal for each (machine, session): the terminal record
+    in force when the session started; helpers roll up to their parent."""
+    recs = {}
+    for t in db.execute("SELECT * FROM terminals ORDER BY at"):
+        recs.setdefault((t["machine"], t["session"]), []).append(dict(t))
+    by_term = {}
+    for lst in recs.values():
+        for t in lst:
+            by_term[(t["machine"], t["terminal"])] = t
+    out = {}
+    for (machine, session, first_ts) in sessions:
+        lst = recs.get((machine, session))
+        if not lst:
+            out[(machine, session)] = None
+            continue
+        pick = lst[0]
+        for t in lst:
+            if t["at"] <= first_ts + 60:
+                pick = t
+        root, seen = pick, set()
+        while root.get("parent") and (machine, root["parent"]) in by_term and root["parent"] not in seen:
+            seen.add(root["parent"])
+            root = by_term[(machine, root["parent"])]
+        out[(machine, session)] = {"terminal": pick["terminal"], "space": root.get("space"), "tab": root.get("tab"),
+                                   "root_terminal": root["terminal"], "helper": root is not pick}
+    return out
+
+
+def live(db, addresses, now):
+    """Per agent terminal: its current session's cost (helpers folded in),
+    spend over the last hour in 5-minute steps, context and prompt-cache state."""
+    out = {}
+    term_rows = {}
+    for t in db.execute("SELECT * FROM terminals ORDER BY at"):
+        term_rows[(t["machine"], t["terminal"])] = dict(t)  # the latest record wins
+    children = {}
+    for (m, term), t in term_rows.items():
+        if t.get("parent"):
+            children.setdefault((m, t["parent"]), []).append(term)
+    hour_ago = now - 3600
+
+    def session_stats(machine, session):
+        r = db.execute("SELECT COALESCE(SUM(cost),0) c, MAX(ts) last, COUNT(*) n FROM responses "
+                       "WHERE machine=? AND session=?", (machine, session)).fetchone()
+        spark = [0.0] * 12
+        burn = 0.0
+        for x in db.execute("SELECT ts, cost FROM responses WHERE machine=? AND session=? AND ts>=?",
+                            (machine, session, hour_ago)):
+            c = x["cost"] or 0
+            spark[min(11, max(0, int((x["ts"] - hour_ago) // 300)))] += c
+            if x["ts"] >= now - 600:
+                burn += c
+        model = db.execute("SELECT model FROM responses WHERE machine=? AND session=? ORDER BY ts DESC LIMIT 1",
+                           (machine, session)).fetchone()
+        return {"cost": money(r["c"]), "last": r["last"], "responses": r["n"], "spark": [money(v) for v in spark],
+                "burn10": money(burn), "model": model[0] if model else None}
+
+    for addr in addresses:
+        machine, term = (addr.split("/", 1) if "/" in addr else ("", addr))
+        t = term_rows.get((machine, term))
+        if not t:
+            out[addr] = None
+            continue
+        st = session_stats(machine, t["session"])
+        entry = {"session": t["session"], "agent": t.get("agent"), **st, "model_label": model_label(st["model"] or ""),
+                 "helpers": [], "helpers_cost": 0.0, "ctx": None, "cache": None}
+        # Helpers started during this session, and theirs in turn.
+        todo, seen = [(term, t["at"])], {term}
+        while todo:
+            parent, since_at = todo.pop()
+            for h in children.get((machine, parent), []):
+                ht = term_rows.get((machine, h))
+                if not ht or h in seen or ht["at"] < since_at:
+                    continue
+                seen.add(h)
+                hs = session_stats(machine, ht["session"])
+                entry["helpers"].append({"terminal": (f"{machine}/{h}" if machine else h), "cost": hs["cost"]})
+                entry["helpers_cost"] += hs["cost"]
+                todo.append((h, ht["at"]))
+        entry["helpers_cost"] = money(entry["helpers_cost"])
+        if machine == "" and t.get("agent") != "codex":
+            try:
+                with open(os.path.join(STATUS_DIR, f"{t['session']}.json")) as f:
+                    sl = json.load(f)
+            except (OSError, ValueError):
+                sl = None
+            if sl:
+                cw = sl.get("context_window") or {}
+                if cw.get("used_percentage") is not None:
+                    entry["ctx"] = cw["used_percentage"] / 100
+                pc = sl.get("prompt_cache") or {}
+                if pc.get("expires_at"):
+                    model = norm_model((sl.get("model") or {}).get("id") or st["model"] or "")
+                    pm = prices()["models"].get(model) or {}
+                    rate = pm.get("cache_write_long" if pc.get("ttl") == "1h" else "cache_write_short")
+                    toks = pc.get("recache_tokens_if_cold") or cw.get("total_input_tokens") or 0
+                    entry["cache"] = {"expires_at": pc["expires_at"], "ttl": pc.get("ttl"),
+                                      "rewarm": money(toks * rate / 1e6) if rate else None,
+                                      "hit": pc.get("hit_ratio")}
+        else:
+            c = db.execute("SELECT used, window FROM ctx WHERE machine=? AND session=?", (machine, t["session"])).fetchone()
+            if c and c["window"]:
+                entry["ctx"] = c["used"] / c["window"]
+        out[addr] = entry
+    return out
+
+
+def summary(a):
+    db = update() if a.update else connect()
+    now = int(time.time())
+    if a.day:
+        since = int(datetime.strptime(a.day, "%Y-%m-%d").timestamp())
+        until = int((datetime.strptime(a.day, "%Y-%m-%d") + timedelta(days=1)).timestamp())
+        rng = "day"
+    elif a.range == "all":
+        since, until, rng = None, None, "all"
+    else:
+        since, until, rng = day_start(RANGES.get(a.range, 6)), None, a.range
+    where, args = where_clause(a, since, until)
+    tot = db.execute(f"SELECT {SUMS}, MIN(ts) AS first FROM responses WHERE {where}", args).fetchone()
+    unpriced_models = [r[0] for r in db.execute(
+        f"SELECT DISTINCT model FROM responses WHERE {where} AND cost IS NULL", args)]
+
+    # Time series: hours for one day, days otherwise.
+    hourly = rng in ("today", "day")
+    fmt = "%Y-%m-%d %H:00" if hourly else "%Y-%m-%d"
+    series = {}
+    q = (f"SELECT strftime('{fmt}', ts, 'unixepoch', 'localtime') AS b, agent, model, project, {SUMS} "
+         f"FROM responses WHERE {where} GROUP BY b, agent, model, project")
+    for r in db.execute(q, args):
+        s = series.setdefault(r["b"], {"bucket": r["b"], "cost": 0.0, "responses": 0, "agents": {}, "models": {},
+                                       "projects": {}, "tokens": {k: 0 for k in TOKEN_FIELDS},
+                                       "parts": {k[2:]: 0.0 for k in COST_FIELDS}})
+        s["cost"] += r["cost"]; s["responses"] += r["n"]
+        for key, val in (("agents", r["agent"]), ("models", r["model"]), ("projects", r["project"])):
+            s[key][val] = s[key].get(val, 0) + r["cost"]
+        for k in TOKEN_FIELDS:
+            s["tokens"][k] += r[k]
+        for k in COST_FIELDS:
+            s["parts"][k[2:]] += r[k]
+    # Every bucket of the range, empty ones included, so charts keep their spacing.
+    first = since if since is not None else tot["first"]
+    if first is not None:
+        step = timedelta(hours=1) if hourly else timedelta(days=1)
+        t = datetime.fromtimestamp(first).replace(minute=0, second=0, microsecond=0)
+        if not hourly:
+            t = t.replace(hour=0)
+        end = datetime.fromtimestamp(until if until is not None else now)
+        if hourly and until is None:
+            end = end.replace(hour=23)
+        while t <= end:
+            b = t.strftime(fmt)
+            series.setdefault(b, {"bucket": b, "cost": 0.0, "responses": 0, "agents": {}, "models": {},
+                                  "projects": {}, "tokens": {k: 0 for k in TOKEN_FIELDS},
+                                  "parts": {k[2:]: 0.0 for k in COST_FIELDS}})
+            t += step
+    series = [series[k] for k in sorted(series)]
+    for s in series:
+        s["cost"] = money(s["cost"])
+        for key in ("agents", "models", "projects", "parts"):
+            s[key] = {k: money(v) for k, v in s[key].items()}
+
+    # Sessions: top ones for the range, and attribution to spaces.
+    srows = db.execute(
+        f"SELECT machine, session, agent, MIN(ts) AS first, MAX(ts) AS last, COUNT(DISTINCT sub) AS subs, "
+        f"project, {SUMS} FROM responses WHERE {where} GROUP BY machine, session ORDER BY cost DESC", args).fetchall()
+    starts = {(r[0], r[1]): r[2] for r in db.execute("SELECT machine, session, MIN(ts) FROM responses GROUP BY machine, session")}
+    attr = attribute_sessions(db, [(r["machine"], r["session"], starts.get((r["machine"], r["session"]), r["first"]))
+                                   for r in srows])
+    main_model = {}
+    for r in db.execute(f"SELECT machine, session, model, SUM(cost) AS c FROM responses WHERE {where} "
+                        f"GROUP BY machine, session, model ORDER BY c", args):
+        main_model[(r["machine"], r["session"])] = r["model"]
+    spaces = {}
+    sessions = []
+    for r in srows:
+        at = attr.get((r["machine"], r["session"]))
+        space = (at or {}).get("space") or "outside Herdr"
+        sp = spaces.setdefault(space, {"key": space, "label": space, "cost": 0.0, "cost_sub": 0.0, "responses": 0,
+                                       "tokens": {k: 0 for k in TOKEN_FIELDS}, "parts": {k[2:]: 0.0 for k in COST_FIELDS}})
+        sp["cost"] += r["cost"]; sp["cost_sub"] += r["cost_sub"]; sp["responses"] += r["n"]
+        for k in TOKEN_FIELDS:
+            sp["tokens"][k] += r[k]
+        for k in COST_FIELDS:
+            sp["parts"][k[2:]] += r[k]
+        sessions.append({"machine": r["machine"] or local_label(), "session": r["session"], "agent": r["agent"],
+                         "model": main_model.get((r["machine"], r["session"])), "project": r["project"],
+                         "first": r["first"], "last": r["last"], "subagents": r["subs"], "cost": money(r["cost"]),
+                         "cost_sub": money(r["cost_sub"]), "responses": r["n"], "unpriced": r["unpriced"],
+                         "where": at, "tokens": tokens(r), "parts": parts(r)})
+    by_space = sorted(spaces.values(), key=lambda x: -x["cost"])
+    for s in by_space:
+        s["cost"], s["cost_sub"] = money(s["cost"]), money(s["cost_sub"])
+        s["parts"] = {k: money(v) for k, v in s["parts"].items()}
+
+    # Heatmap: a year of days, filters applied, range ignored.
+    hw, hargs = where_clause(a, day_start(370), None)
+    heat = [{"day": r[0], "cost": money(r[1]), "responses": r[2]} for r in db.execute(
+        f"SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS d, SUM(cost), COUNT(*) FROM responses "
+        f"WHERE {hw} GROUP BY d ORDER BY d", hargs)]
+
+    month_start = int(datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+    month = db.execute("SELECT COALESCE(SUM(cost),0) FROM responses WHERE agent='claude' AND ts >= ?",
+                       (month_start,)).fetchone()[0]
+
+    limits = [{"machine": r["machine"] or local_label(), "agent": r["agent"], "window": r["win"], "used": r["used"],
+               "resets_at": r["resets_at"], "plan": r["plan"], "seen_at": r["seen_at"]}
+              for r in db.execute("SELECT * FROM limits ORDER BY agent, win, seen_at DESC")]
+    machines = [r[0] or local_label() for r in db.execute("SELECT DISTINCT machine FROM responses")]
+    syncs = {k[5:]: int(v) for k, v in db.execute("SELECT key, value FROM meta WHERE key LIKE 'sync:%'")}
+
+    out = {
+        "generated_at": now, "range": rng, "since": since, "until": until, "bucket": "hour" if hourly else "day",
+        "filters": {k: getattr(a, k) for k in ("agent", "machine", "project", "model", "session", "day") if getattr(a, k)},
+        "totals": {"cost": money(tot["cost"]), "cost_sub": money(tot["cost_sub"]), "responses": tot["n"],
+                   "unpriced": tot["unpriced"] or 0, "unpriced_models": unpriced_models, "first": tot["first"],
+                   "tokens": tokens(tot), "parts": parts(tot)},
+        "series": series,
+        "by": {
+            "agent": group(db, where, args, "agent", lambda k: {"claude": "Claude Code", "codex": "Codex"}.get(k, k)),
+            "model": group(db, where, args, "model", model_label),
+            "project": group(db, where, args, "project", limit=30),
+            "machine": group(db, where, args, "machine", lambda k: k or local_label()),
+            "space": by_space[:30],
+        },
+        "sessions": sessions[: (500 if (a.day or a.session) else 15)],
+        "heat": heat,
+        "month": {"cost": money(month), "plan": PLAN_USD, "start": month_start},
+        "limits": limits,
+        "meta": {"prices_as_of": prices().get("as_of"), "updated_at": int(get_meta(db, "updated_at", "0")),
+                 "machines": machines, "synced": syncs, "local": local_label()},
+    }
+    if a.live is not None:
+        out["live"] = live(db, [x for x in a.live.split(",") if x], now)
+    for g in out["by"]["machine"]:
+        g["key"] = g["label"]
+    if a.session:
+        out["responses"] = [dict(r) for r in db.execute(
+            f"SELECT ts, model, sub, input, cache_read, cache_w_short, cache_w_long, output, reasoning, cost "
+            f"FROM responses WHERE {where} ORDER BY ts DESC LIMIT 300", args)]
+    json.dump(out, sys.stdout, separators=(",", ":"))
+    sys.stdout.write("\n")
+
+
+# ---------------------------------------------------------------- export / import / sync
+
+def export(a):
+    """This machine's changes after --since, in seq order: rows ("r") and
+    deletions ("del"); then terminals and limits; framed by a head line (this
+    database's identity and high-water mark) and an end line."""
+    db = connect()
+    since = int(a.since or 0)
+    top = int(get_meta(db, "seq", "0"))
+    print(json.dumps({"t": "head", "db": get_meta(db, "db_id"), "since": since, "seq": top}))
+    changes = [("r", r["seq"], r) for r in db.execute("SELECT * FROM responses WHERE machine='' AND seq > ?", (since,))]
+    changes += [("del", r["seq"], r) for r in db.execute("SELECT * FROM tombstones WHERE machine='' AND seq > ?", (since,))]
+    for kind, _seq, r in sorted(changes, key=lambda c: c[1]):
+        d = dict(r)
+        d.pop("machine")
+        print(json.dumps({"t": kind, **d}, separators=(",", ":")))
+    for r in db.execute("SELECT * FROM terminals WHERE machine=''"):
+        d = dict(r); d.pop("machine")
+        print(json.dumps({"t": "term", **d}, separators=(",", ":")))
+    for r in db.execute("SELECT * FROM limits WHERE machine=''"):
+        d = dict(r); d.pop("machine")
+        print(json.dumps({"t": "lim", **d}, separators=(",", ":")))
+    print(json.dumps({"t": "end", "seq": top}))
+
+
+def read_export(stream):
+    """Parse an export: (head, items, end seq) or None if it was cut short."""
+    head, items, end = None, [], None
+    for line in stream:
+        d = parse_json(line.encode() if isinstance(line, str) else line)
+        if not d:
+            continue
+        t = d.pop("t", None)
+        if t == "head":
+            head = d
+        elif t == "end":
+            end = int(d.get("seq") or 0)
+        elif t in ("r", "del", "term", "lim"):
+            items.append((t, d))
+    return None if end is None else (head or {}, items, end)
+
+
+def apply_export(db, machine, items):
+    w = Writer(db, machine)
+    for t, d in items:
+        if t == "r":
+            d.pop("seq", None)
+            w.put(d, merge_max=False)
+        elif t == "del":
+            w.delete(d["agent"], d["rid"])
+        elif t == "term":
+            add_terminal(db, machine, d)
+        elif t == "lim":
+            put_limits(db, machine, {(d["agent"], d["win"]): d})
+    w.done()
+
+
+def cmd_import(a):
+    parsed = read_export(sys.stdin)
+    if parsed is None:
+        print("herdr-usage: import: the export ended early; nothing saved", file=sys.stderr)
+        return 1
+    head, items, end = parsed
+    with Lock():
+        db = connect()
+        apply_export(db, a.machine, items)
+        cur = int(get_meta(db, f"cursor:{a.machine}", "0"))
+        if head.get("db") and head["db"] == get_meta(db, f"dbid:{a.machine}"):
+            set_meta(db, f"cursor:{a.machine}", max(cur, end))
+        set_meta(db, f"sync:{a.machine}", int(time.time()))
+        db.commit()
+    return 0
+
+
+def fetch_export(machine, since):
+    p = subprocess.run(["hc", "exec", "--on", machine, "--", "herdr-usage", "export", "--since", str(since)],
+                       capture_output=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode(errors="replace").strip() or f"exit code {p.returncode}")
+    parsed = read_export(p.stdout.splitlines())
+    if parsed is None:
+        raise RuntimeError("incomplete export")
+    return parsed
+
+
+def cmd_sync(a):
+    """Pull another machine's new rows. One sync at a time (its own lock), so
+    cursors only move forward; a rebuilt source database (new identity, or a
+    high-water mark below our cursor) is replayed from the start."""
+    m = a.machine
+    with Lock(".sync.lock"):
+        db = connect()
+        cursor = int(get_meta(db, f"cursor:{m}", "0"))
+        known = get_meta(db, f"dbid:{m}")
+        db.close()
+        try:
+            head, items, end = fetch_export(m, cursor)
+            if cursor and (head.get("db") != known or int(head.get("seq") or 0) < cursor):
+                cursor = 0
+                head, items, end = fetch_export(m, 0)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:
+            print(f"herdr-usage: sync {m}: {e}", file=sys.stderr)
+            return 1
+        with Lock():
+            db = connect()
+            apply_export(db, m, items)
+            set_meta(db, f"cursor:{m}", end)
+            set_meta(db, f"dbid:{m}", head.get("db") or "")
+            set_meta(db, f"sync:{m}", int(time.time()))
+            db.commit()
+    return 0
+
+
+def cmd_cron(_a):
+    """The timer's job: count, prune old status-line snapshots, pull other machines."""
+    update()
+    cutoff = time.time() - 7 * 86400
+    for f in glob.glob(os.path.join(STATUS_DIR, "*.json")):
+        try:
+            if os.path.getmtime(f) < cutoff:
+                os.remove(f)
+        except OSError:
+            pass
+    rc = 0
+    try:
+        with open(os.path.join(STATE, "sync")) as f:
+            machines = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
+        machines = []
+    for m in machines:
+        rc |= cmd_sync(argparse.Namespace(machine=m))
+    return rc
+
+
+# ---------------------------------------------------------------- status line
+
+def cmd_statusline(_a):
+    """Claude Code statusLine command: keep the JSON (limits, cost) and print
+    a short line. Never fails: a status line must always show something."""
+    raw = sys.stdin.read()
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        d = {}
+    try:
+        sid = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("session_id") or "unknown"))[:80]
+        os.makedirs(STATUS_DIR, exist_ok=True)
+        tmp = os.path.join(STATUS_DIR, f".{sid}.tmp")
+        with open(tmp, "w") as f:
+            f.write(raw)
+        os.replace(tmp, os.path.join(STATUS_DIR, f"{sid}.json"))
+    except OSError:
+        pass
+    model = (d.get("model") or {}).get("display_name") or ""
+    bits = [model] if model else []
+    ctx = d.get("context_window") or {}
+    pct = ctx.get("used_percentage")
+    if pct is not None:
+        bits.append(f"ctx {round(pct)}%")
+    rl = d.get("rate_limits") or {}
+    for key, name in (("five_hour", "5h"), ("seven_day", "wk")):
+        w = rl.get(key) or {}
+        if w.get("used_percentage") is not None:
+            bits.append(f"{name} {round(w['used_percentage'])}%")
+    print(" · ".join(bits) if bits else "Claude Code")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="herdr-usage", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    u = sp.add_parser("update", help="read new transcript bytes into the database")
+    u.add_argument("-v", "--verbose", action="store_true")
+    s = sp.add_parser("summary", help="JSON for the usage pane")
+    s.add_argument("--range", default="7d", choices=["today", "7d", "30d", "90d", "all"])
+    s.add_argument("--agent"); s.add_argument("--machine"); s.add_argument("--project"); s.add_argument("--model")
+    s.add_argument("--day", help="YYYY-MM-DD: that day's sessions (drill-down)")
+    s.add_argument("--session", help="one session and its responses (drill-down)")
+    s.add_argument("--update", action="store_true", help="run update first")
+    s.add_argument("--live", help="comma-separated agent terminals (t5, vps/t3): per-terminal live figures")
+    e = sp.add_parser("export", help="this machine's rows changed after --since (JSON lines)")
+    e.add_argument("--since", default="0")
+    i = sp.add_parser("import", help="read an export from stdin")
+    i.add_argument("--machine", required=True)
+    y = sp.add_parser("sync", help="pull a machine's new rows via hc exec --on")
+    y.add_argument("machine")
+    sp.add_parser("cron", help="the timer's job: update, then sync the machines in <state>/sync")
+    sp.add_parser("statusline", help="Claude Code status line (reads its JSON on stdin)")
+    sp.add_parser("reprice", help="recompute every cost from prices.json")
+    a = ap.parse_args(argv)
+    if a.cmd == "update":
+        update(quiet=not a.verbose)
+    elif a.cmd == "summary":
+        summary(a)
+    elif a.cmd == "export":
+        export(a)
+    elif a.cmd == "import":
+        return cmd_import(a)
+    elif a.cmd == "sync":
+        return cmd_sync(a)
+    elif a.cmd == "cron":
+        return cmd_cron(a)
+    elif a.cmd == "statusline":
+        return cmd_statusline(a)
+    elif a.cmd == "reprice":
+        with Lock():
+            db = connect()
+            reprice_all(db)
+            db.commit()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

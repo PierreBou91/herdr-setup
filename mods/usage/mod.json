@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Agent usage",
+  "palette": [
+    {
+      "title": "Agent usage",
+      "command": "tab.new",
+      "args": { "name": "Usage", "mod": "usage" },
+      "words": "usage cost tokens spend dollars api price limits claude codex quota"
+    },
+    {
+      "title": "Agent usage beside",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "usage" },
+      "words": "usage cost tokens spend dollars api price limits claude codex quota split"
+    }
+  ]
+}

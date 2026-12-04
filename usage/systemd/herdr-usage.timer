@@ -1,0 +1,12 @@
+# Every 10 minutes, so usage history survives the agents' transcript cleanup
+# even when the usage pane is closed.
+[Unit]
+Description=Count coding-agent usage every 10 minutes (herdr-usage)
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

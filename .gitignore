@@ -9,3 +9,5 @@ docs/tests/*.results.md
 
 # Council log: private, kept in ~/.local/state/herdr-council/
 council/log.md
+*.db
+__pycache__/

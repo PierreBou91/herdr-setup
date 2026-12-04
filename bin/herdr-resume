@@ -70,6 +70,22 @@ record_agent() {   # record_agent <agent> <terminal> <session id> <cwd> <hc get 
     --arg k "$ag" '{kind: $k, terminal: $t, session: $s, cwd: $c, flags: $f, helper: $h, where: $w, ended: false, at: $at}')"
 }
 
+# One line per session start for herdr-usage (bin/herdr-usage): which terminal,
+# space and tab ran the session, and the helper's parent. Never fails the hook.
+log_usage_session() {   # log_usage_session <agent> <terminal> <session id> <cwd> <hc get json>
+  local f="${HERDR_USAGE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-usage}/sessions.jsonl"
+  mkdir -p "$(dirname -- "$f")" 2>/dev/null || return 0
+  [ ! -e "$f" ] || [ -f "$f" ] || return 0   # only ever append to a plain file (never block on a pipe)
+  jq -c --arg a "$1" --arg t "$2" --arg s "$3" --arg c "$4" --argjson at "$(date +%s)" \
+    '(.labels.where // "") as $w | ($w | index(" / ")) as $i
+     | {session: $s, terminal: $t, agent: $a, cwd: $c, at: $at,
+        space: (if $i then $w[:$i] elif $w != "" then $w else null end),
+        tab: (if $i then $w[$i+3:] else null end),
+        parent: (.parent | if type == "object" then (.address // .terminal // .id // null) else . end)}' \
+    <<<"$5" 2>/dev/null >>"$f"
+  return 0
+}
+
 cmd_hook() {
   local input t ev sid cwd reason j f ag
   input=$(cat)
@@ -87,7 +103,8 @@ cmd_hook() {
         || case "$(jq -r '.transcript_path // empty' <<<"$input" 2>/dev/null)" in
              */.codex/*) ag=codex ;; *) ag=claude ;;
            esac
-      record_agent "$ag" "$t" "$sid" "${cwd:-$PWD}" "$j" ;;
+      record_agent "$ag" "$t" "$sid" "${cwd:-$PWD}" "$j"
+      log_usage_session "$ag" "$t" "$sid" "${cwd:-$PWD}" "$j" ;;
     SessionEnd)
       # Only a deliberate exit (/exit, ctrl-d, logout) means "don't bring it
       # back". A reboot or a kill leaves the record as it was.
