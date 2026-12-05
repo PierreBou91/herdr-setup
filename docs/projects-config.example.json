@@ -1,0 +1,4 @@
+{
+  "ledger": ["python3", "~/path/to/ledger.py", "projects", "--json"],
+  "search": ["python3", "~/path/to/ledger.py", "search", "{words}", "--json"]
+}

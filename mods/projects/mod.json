@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Projects",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Projects",
+      "command": "tab.new",
+      "args": { "name": "Projects", "mod": "projects" },
+      "words": "projects ledger portfolio handoff pickup wake resume conversations repos overview"
+    },
+    {
+      "title": "Projects beside",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "projects" },
+      "words": "projects ledger portfolio handoff pickup wake resume conversations repos overview split"
+    }
+  ]
+}

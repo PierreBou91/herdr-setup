@@ -117,6 +117,19 @@ agent_resume_line() {
   esac
 }
 
+# agent_resume_argv <agent> <session id>: one argument per line, the command
+# that resumes that conversation in a new Herdr terminal (started in the
+# conversation's own folder: Claude Code finds sessions per folder).
+agent_resume_argv() {
+  local a=$1 sid=$2
+  [ -n "$sid" ] || { echo "agent_resume_argv: no session id" >&2; return 1; }
+  case "$a" in
+    claude) agent_cmd claude || return 1; printf '%s\n' --resume "$sid" ;;
+    codex)  agent_cmd codex || return 1; printf '%s\n' resume --no-daemon "$sid" ;;
+    *) echo "agent_resume_argv: unknown agent '$a' (known: $AGENTS)" >&2; return 1 ;;
+  esac
+}
+
 # --- Where an agent runs ----------------------------------------------------
 # A terminal on another Herdr machine is addressed <machine>/<id>: its process
 # and its files are there, so the lookups below run there (hc exec --on).

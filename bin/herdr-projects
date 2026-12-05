@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""herdr-projects: live state for the Herdr projects pane (mods/projects).
+
+The pane shows a project ledger (what each project is, its folders...) that
+another program owns; this helper adds what only this machine knows now:
+conversations that can be resumed, git state and weekly activity.
+
+  herdr-projects state             JSON: the ledger + live state per project
+  herdr-projects search WORDS...   JSON: the ledger's full-text hits
+  herdr-projects argv resume AGENT SESSION
+                                   JSON argv that resumes that conversation
+  herdr-projects argv fresh AGENT  JSON argv that starts a fresh agent
+
+Configuration (local, never in the repo): $HERDR_PROJECTS_CONFIG, default
+~/.config/herdr-projects/config.json:
+  {"ledger": ["python3", "~/path/ledger.py", "projects", "--json"],
+   "search": ["python3", "~/path/ledger.py", "search", "{words}", "--json"]}
+"{words}" expands to the search words, one argument each.
+
+Privacy: transcripts hold whatever was pasted into them. Only ids, folders,
+titles, timestamps and sizes are read: a line is parsed only when its raw
+bytes show a title record, and the folder is cut out of a line with a pattern.
+Message text is never parsed, cached or printed.
+
+Python 3 standard library only.
+"""
+
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+CONFIG = os.environ.get("HERDR_PROJECTS_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "herdr-projects", "config.json")
+CACHE_DIR = os.environ.get("HERDR_PROJECTS_CACHE") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "herdr-projects")
+CACHE = os.path.join(CACHE_DIR, "cache.json")
+CACHE_VERSION = 1
+SELF_DIR = os.path.dirname(os.path.realpath(__file__))
+AGENTS_SH = os.path.join(SELF_DIR, "..", "lib", "agents.sh")
+
+WEEKS = 26                     # timeline columns
+DAY = 86400
+WEEK = 7 * DAY
+DORMANT_GIT_EVERY = 600        # s between git checks of a dormant project's folders
+CLAUDE_DEFAULT_KEEP_DAYS = 30  # Claude Code deletes a transcript this long after its last use
+
+CWD_RE = re.compile(rb'"cwd":\s*"((?:[^"\\]|\\.)*)"')
+TS_RE = re.compile(rb'"timestamp":\s*"([0-9T:.\-+Z]+)"')
+# Raw bytes of a title record. Inside message text the quotes are escaped
+# (ai-title\"), so a pasted look-alike never matches.
+TITLE_MARKS = (b'ai-title"', b'custom-title"')
+
+
+def now():
+    v = os.environ.get("HERDR_PROJECTS_NOW")
+    return float(v) if v else time.time()
+
+
+def die(msg, code=1):
+    print(json.dumps({"error": msg}))
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- config / ledger
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read {CONFIG}: {e}")
+    return cfg if isinstance(cfg, dict) else None
+
+
+def expand(argv, words=None):
+    out = []
+    for a in argv:
+        if a == "{words}":
+            out.extend(words or [])
+        else:
+            out.append(os.path.expanduser(a))
+    return out
+
+
+def run_json(argv, timeout=30):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"{os.path.basename(argv[0])} exited {r.returncode}: {r.stderr.strip()[:300]}")
+    return json.loads(r.stdout)
+
+
+# ---------------------------------------------------------------- cache
+
+def load_cache():
+    try:
+        with open(CACHE) as f:
+            c = json.load(f)
+        if (isinstance(c, dict) and c.get("version") == CACHE_VERSION
+                and all(isinstance(c.get(k), dict) for k in ("conversations", "gitlog", "gitstatus"))):
+            return c
+    except (OSError, ValueError):
+        pass
+    return {"version": CACHE_VERSION, "conversations": {}, "gitlog": {}, "gitstatus": {}}
+
+
+def save_cache(c):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".cache.", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f, separators=(",", ":"))
+    os.replace(tmp, CACHE)
+
+
+# ---------------------------------------------------------------- conversations
+
+def iso_epoch(s):
+    """ISO 8601 (Z or offset) -> epoch seconds, or None."""
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return None
+
+
+def claude_keep_days():
+    try:
+        with open(os.path.join(CLAUDE_HOME, "settings.json")) as f:
+            v = json.load(f).get("cleanupPeriodDays")
+        if isinstance(v, (int, float)) and v >= 0:
+            return v
+    except (OSError, ValueError, AttributeError):
+        pass
+    return CLAUDE_DEFAULT_KEEP_DAYS
+
+
+def scan_claude(path, st, old):
+    """Read what's new in a Claude transcript since the cached offset."""
+    ident = f"{st.st_dev}:{st.st_ino}"
+    e = old if (old and old.get("ident") == ident and old.get("offset", 0) <= st.st_size) else None
+    if e and e.get("size") == st.st_size and e.get("mtime") == st.st_mtime:
+        return e
+    e = dict(e) if e else {"ident": ident, "offset": 0, "cwd": None, "started": None,
+                           "ai_title": None, "custom_title": None}
+    with open(path, "rb") as f:
+        f.seek(e["offset"])
+        pos = e["offset"]
+        for line in f:
+            if not line.endswith(b"\n"):
+                break  # a line still being written: read it next time
+            pos += len(line)
+            if e["cwd"] is None:
+                m = CWD_RE.search(line)
+                # A record's own "cwd" comes before its "message"; one after it is inside a tool call.
+                msg = line.find(b'"message"')
+                if m and (msg < 0 or m.start() < msg):
+                    try:
+                        v = json.loads(b'"' + m.group(1) + b'"')
+                        if v.startswith("/"):
+                            e["cwd"] = v
+                    except ValueError:
+                        pass
+            if e["started"] is None:
+                m = TS_RE.search(line)
+                if m:
+                    e["started"] = iso_epoch(m.group(1).decode())
+            if TITLE_MARKS[0] in line or TITLE_MARKS[1] in line:
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                if j.get("type") == "ai-title" and isinstance(j.get("aiTitle"), str):
+                    e["ai_title"] = j["aiTitle"]
+                elif j.get("type") == "custom-title" and isinstance(j.get("customTitle"), str):
+                    e["custom_title"] = j["customTitle"]
+    e.update(offset=pos, size=st.st_size, mtime=st.st_mtime)
+    return e
+
+
+def scan_codex(path, st, old):
+    ident = f"{st.st_dev}:{st.st_ino}"
+    if old and old.get("ident") == ident and old.get("cwd") is not None and old.get("size", 0) <= st.st_size:
+        o = dict(old)
+        o.update(size=st.st_size, mtime=st.st_mtime)
+        return o
+    e = {"ident": ident, "id": None, "cwd": None, "started": None, "size": st.st_size, "mtime": st.st_mtime}
+    with open(path, "rb") as f:
+        first = f.readline()
+    try:
+        j = json.loads(first)
+        if j.get("type") == "session_meta":
+            p = j.get("payload") if isinstance(j.get("payload"), dict) else {}
+            sid, cwd = p.get("id"), p.get("cwd")
+            e["id"] = sid if isinstance(sid, str) else None
+            e["cwd"] = cwd if isinstance(cwd, str) and cwd.startswith("/") else None
+            ts = p.get("timestamp") or j.get("timestamp")
+            e["started"] = iso_epoch(ts) if isinstance(ts, str) else None
+    except (ValueError, AttributeError):
+        pass
+    return e
+
+
+def codex_titles():
+    titles = {}
+    try:
+        with open(os.path.join(CODEX_HOME, "session_index.jsonl"), "rb") as f:
+            for line in f:
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(j, dict) and isinstance(j.get("id"), str) and isinstance(j.get("thread_name"), str):
+                    titles[j["id"]] = j["thread_name"]
+    except OSError:
+        pass
+    return titles
+
+
+def running_claude_sessions():
+    """Session ids of Claude Code processes alive now (its own records)."""
+    out = {}
+    for p in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
+        try:
+            with open(p) as f:
+                j = json.load(f)
+            pid = int(j.get("pid"))
+            os.kill(pid, 0)
+        except (OSError, ValueError, TypeError):
+            continue
+        if j.get("sessionId"):
+            out[j["sessionId"]] = j.get("status") or "running"
+    return out
+
+
+def running_codex_rollouts():
+    """Rollout files held open by running Codex processes (Linux /proc; elsewhere none known)."""
+    out = set()
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(os.path.join(d, "comm")) as f:
+                if not f.read().startswith("codex"):
+                    continue
+            for fd in os.listdir(os.path.join(d, "fd")):
+                try:
+                    t = os.readlink(os.path.join(d, "fd", fd))
+                except OSError:
+                    continue
+                if t.endswith(".jsonl") and "/rollout-" in t:
+                    out.add(t)
+        except OSError:
+            continue
+    return out
+
+
+def conversations(cache):
+    t = now()
+    keep = claude_keep_days()
+    old = cache.get("conversations", {})
+    fresh = {}
+    found = []
+    for path in glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", "*.jsonl")):
+        try:
+            st = os.stat(path)
+            e = scan_claude(path, st, old.get(path))
+        except OSError:
+            continue
+        fresh[path] = e
+        if not e.get("cwd"):
+            continue
+        sid = os.path.basename(path)[:-len(".jsonl")]
+        expires = e["mtime"] + keep * DAY
+        found.append({"agent": "claude", "id": sid, "cwd": e["cwd"],
+                      "title": e.get("custom_title") or e.get("ai_title"),
+                      "started": e.get("started"), "last_used": e["mtime"], "size": e["size"],
+                      "expires_at": expires, "days_left": max(0, int((expires - t) // DAY))})
+    titles = codex_titles()
+    for path in glob.glob(os.path.join(CODEX_HOME, "sessions", "*", "*", "*", "rollout-*.jsonl")):
+        try:
+            st = os.stat(path)
+            e = scan_codex(path, st, old.get(path))
+        except OSError:
+            continue
+        fresh[path] = e
+        if not e.get("cwd") or not e.get("id"):
+            continue
+        found.append({"agent": "codex", "id": e["id"], "cwd": e["cwd"], "title": titles.get(e["id"]), "path": path,
+                      "started": e.get("started"), "last_used": e["mtime"], "size": e["size"],
+                      "expires_at": None, "days_left": None})  # Codex never deletes sessions by itself
+    cache["conversations"] = fresh  # forget deleted files
+    running = running_claude_sessions()
+    open_rollouts = running_codex_rollouts()
+    for c in found:
+        path = c.pop("path", None)
+        c["running"] = c["id"] in running if c["agent"] == "claude" else os.path.realpath(path) in open_rollouts
+    return found, {"claude_days": keep, "codex_days": None}
+
+
+# ---------------------------------------------------------------- git
+
+def git(path, *args, timeout=8):
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    r = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip())
+    return r.stdout
+
+
+def git_status(path):
+    out = git(path, "status", "--porcelain=v2", "--branch")
+    s = {"branch": None, "oid": None, "upstream": None, "ahead": 0, "behind": 0, "changed": 0, "untracked": 0}
+    for line in out.splitlines():
+        if line.startswith("# branch.head "):
+            h = line[len("# branch.head "):]
+            s["branch"] = None if h == "(detached)" else h
+        elif line.startswith("# branch.oid "):
+            o = line[len("# branch.oid "):]
+            s["oid"] = None if o == "(initial)" else o
+        elif line.startswith("# branch.upstream "):
+            s["upstream"] = line[len("# branch.upstream "):]
+        elif line.startswith("# branch.ab "):
+            a, b = line[len("# branch.ab "):].split()
+            s["ahead"], s["behind"] = int(a), -int(b)
+        elif line.startswith("? "):
+            s["untracked"] += 1
+        elif line and not line.startswith("#") and not line.startswith("! "):
+            s["changed"] += 1
+    # Unpushed: commits on no remote at all (works without an upstream too).
+    remotes = git(path, "remote").split()
+    s["has_remote"] = bool(remotes)
+    if s["oid"] and remotes:
+        s["unpushed"] = int(git(path, "rev-list", "--count", "HEAD", "--not", "--remotes").strip() or 0)
+    else:
+        s["unpushed"] = None
+    return s
+
+
+def git_weeks(path, oid, cache, t):
+    """Commit times over the timeline window, cached per HEAD commit."""
+    c = cache.setdefault("gitlog", {}).get(path)
+    if c and c.get("oid") == oid and t - c.get("at", 0) < DAY:
+        return c["times"]
+    since = int(t - WEEKS * WEEK - WEEK)
+    times = [int(x) for x in git(path, "log", f"--since={since}", "--format=%ct").split()] if oid else []
+    cache["gitlog"][path] = {"oid": oid, "at": t, "times": times}
+    return times
+
+
+def git_states(folders, dormant, cache, t):
+    """folders: paths that are repos. Returns {path: status or {"error"}} and commit times."""
+    old = cache.setdefault("gitstatus", {})
+    todo, result = [], {}
+    for p in folders:
+        c = old.get(p)
+        if p in dormant and c and t - c.get("at", 0) < DORMANT_GIT_EVERY:
+            result[p] = c["s"]
+        else:
+            todo.append(p)
+
+    def one(p):
+        try:
+            return p, git_status(p)
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+            return p, {"error": str(e)[:200]}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for p, s in ex.map(one, todo):
+            result[p] = s
+            old[p] = {"at": t, "s": s}
+    for p in list(old):
+        if p not in folders:
+            del old[p]
+    times = {}
+    for p, s in result.items():
+        if "error" in s:
+            continue
+        try:
+            times[p] = git_weeks(p, s.get("oid"), cache, t)
+        except (RuntimeError, subprocess.TimeoutExpired, OSError):
+            times[p] = []
+    for p in list(cache["gitlog"]):
+        if p not in folders:
+            del cache["gitlog"][p]
+    return result, times
+
+
+# ---------------------------------------------------------------- matching
+
+def norm(p):
+    return os.path.normpath(os.path.expanduser(p)) if p else p
+
+
+class Matcher:
+    """A path belongs to the project whose folder is its longest prefix."""
+
+    def __init__(self, projects):
+        pairs = {}
+        for p in projects:
+            for f in p.get("folders") or []:
+                if f.get("path"):
+                    for v in (norm(f["path"]), os.path.realpath(norm(f["path"]))):
+                        pairs.setdefault(v, p["id"])
+        self.folders = sorted(pairs.items(), key=lambda x: -len(x[0]))
+
+    def project_of(self, path):
+        path = norm(path)
+        if not path:
+            return None
+        for cand in dict.fromkeys((path, os.path.realpath(path))):
+            for f, pid in self.folders:
+                if cand == f or cand.startswith(f.rstrip("/") + "/"):
+                    return pid
+        return None
+
+
+def week_index(ts, t):
+    """0..WEEKS-1, the last being the week (Monday-based, local time) containing t."""
+    def monday(x):
+        lt = time.localtime(x)
+        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - lt.tm_wday, 0, 0, 0, 0, 0, -1))
+    w = int(round((monday(t) - monday(ts)) / WEEK))
+    i = WEEKS - 1 - w
+    return i if 0 <= i < WEEKS else None
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_state():
+    t = now()
+    try:
+        cfg = load_config()
+    except RuntimeError as e:
+        die(str(e))
+    if not cfg or not cfg.get("ledger"):
+        print(json.dumps({"schema": 1, "generated_at": t, "ledger": None, "live": None,
+                          "error": "not_configured", "config": CONFIG}))
+        return
+    try:
+        ledger = run_json(expand(cfg["ledger"]))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print(json.dumps({"schema": 1, "generated_at": t, "ledger": None, "live": None,
+                          "error": f"ledger: {e}", "config": CONFIG}))
+        return
+    projects = ledger.get("projects") if isinstance(ledger, dict) else None
+    if not isinstance(projects, list):
+        print(json.dumps({"schema": 1, "generated_at": t, "ledger": None, "live": None,
+                          "error": "ledger: no \"projects\" list in its output", "config": CONFIG}))
+        return
+    projects = [p for p in projects if isinstance(p, dict) and isinstance(p.get("id"), str)]
+    for p in projects:
+        if not isinstance(p.get("folders"), list):
+            p["folders"] = []
+        p["folders"] = [f for f in p["folders"] if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    ledger["projects"] = projects
+    match = Matcher(projects)
+    cache = load_cache()
+
+    convs, retention = conversations(cache)
+    live = {p["id"]: {"conversations": [], "git": {}, "weeks": [0] * WEEKS} for p in projects}
+    unmatched = 0
+    for c in convs:
+        pid = match.project_of(c["cwd"])
+        if pid is None:
+            unmatched += 1
+            continue
+        L = live[pid]
+        L["conversations"].append(c)
+        marks = {week_index(c["started"], t) if c.get("started") else None, week_index(c["last_used"], t)}
+        for i in marks:
+            if i is not None:
+                L["weeks"][i] += 1
+    for L in live.values():
+        L["conversations"].sort(key=lambda c: -c["last_used"])
+
+    repos, owner, dormant = [], {}, set()
+    for p in projects:
+        for f in p.get("folders") or []:
+            path = norm(f.get("path"))
+            if path and f.get("exists") and f.get("git") and path not in owner:
+                repos.append(path)
+                owner[path] = p["id"]
+                if p.get("status") == "dormant":
+                    dormant.add(path)
+    states, times = git_states(repos, dormant, cache, t)
+    for path, s in states.items():
+        live[owner[path]]["git"][path] = s
+    seen = set()
+    for path, ts in times.items():
+        key = (owner[path], (states.get(path) or {}).get("oid"))
+        if key[1] and key in seen:
+            continue  # the same history, already counted for this project
+        seen.add(key)
+        w = live[owner[path]]["weeks"]
+        for x in ts:
+            i = week_index(x, t)
+            if i is not None:
+                w[i] += 1
+
+    try:
+        save_cache(cache)
+    except OSError:
+        pass
+    print(json.dumps({"schema": 1, "generated_at": t, "ledger": ledger,
+                      "live": {"projects": live, "retention": retention, "unmatched_conversations": unmatched,
+                               "weeks": WEEKS},
+                      "error": None}, separators=(",", ":")))
+
+
+def cmd_search(words):
+    try:
+        cfg = load_config()
+    except RuntimeError as e:
+        die(str(e))
+    if not cfg or not cfg.get("search"):
+        print(json.dumps({"hits": [], "error": "not_configured"}))
+        return
+    try:
+        res = run_json(expand(cfg["search"], words))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        die(f"search: {e}")
+    print(json.dumps(res))
+
+
+def cmd_argv(kind, agent, session=None):
+    fn = {"resume": "agent_resume_argv", "fresh": "agent_helper_argv"}.get(kind)
+    if not fn or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", agent or ""):
+        die("usage: herdr-projects argv resume AGENT SESSION | argv fresh AGENT", 2)
+    if kind == "resume" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", session or ""):
+        die("argv resume: bad session id", 2)
+    args = [agent] + ([session] if kind == "resume" else [])
+    r = subprocess.run(["bash", "-c", f'. "$0"; {fn} "$@"', AGENTS_SH, *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(r.stderr.strip() or f"{fn} failed")
+    print(json.dumps({"argv": [x for x in r.stdout.split("\n") if x != ""]}))
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    c = argv[0]
+    if c == "state":
+        cmd_state()
+    elif c == "search":
+        cmd_search(argv[1:])
+    elif c == "argv" and len(argv) >= 3:
+        cmd_argv(argv[1], argv[2], argv[3] if len(argv) > 3 else None)
+    else:
+        die(f"unknown command: {' '.join(argv)} (see --help)", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
