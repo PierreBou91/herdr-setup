@@ -11,3 +11,6 @@ docs/tests/*.results.md
 council/log.md
 *.db
 __pycache__/
+
+# Plans, mockups and private notes: local only (they name private machines and projects)
+docs/plans/
