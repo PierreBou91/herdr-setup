@@ -198,13 +198,46 @@ export default class Projects extends View {
 
   // ------------------------------------------------------------ model
 
-  /** Running coding agents on this machine, each with its folder. */
+  /** Running coding agents on this machine, each with its folder: the ones in panes, then
+   *  helpers (started with `hc run --bg`, no pane), placed by their own folder and named
+   *  after the pane agent that started them. */
   liveAgents() {
     const paneCwd = new Map(panes().map((p) => [p.pane, p.cwd]));
-    const termCwd = new Map(terminals().map((t) => [t.address, t.cwd]));
-    return agents()
+    const terms = terminals();
+    const termCwd = new Map(terms.map((t) => [t.address, t.cwd]));
+    const shown = agents()
       .filter((a) => AGENT_OF_APP[a.app] && !a.address.includes("/"))
       .map((a) => ({ ...a, agent: AGENT_OF_APP[a.app], cwd: paneCwd.get(a.pane) || termCwd.get(a.address) || null }));
+    const byAddr = new Map(terms.map((t) => [t.address, t]));
+    const inPane = new Map(shown.map((a) => [a.address, a]));
+    // The pane agent a helper reports to: up its parents until one has a pane.
+    const owner = (t) => {
+      for (let p = t.parent, n = 0; p && n < 10; n++) {
+        if (inPane.has(p)) return inPane.get(p);
+        p = byAddr.get(p)?.parent;
+      }
+      return null;
+    };
+    const helpers = terms
+      .filter((t) => !inPane.has(t.address) && !String(t.address).includes("/") && t.state === "live")
+      .map((t) => ({ t, agent: AGENT_OF_APP[t.agent || t.report?.app || t.status_app] }))
+      .filter(({ t, agent }) => agent && STATUS_WORD[t.status])
+      .map(({ t, agent }) => {
+        const of = owner(t);
+        return {
+          address: t.address, agent, app: t.agent, program: t.program, status: t.status, cwd: t.cwd || null,
+          since: t.status_ms ?? null, helper: true, name: t.name || null, of,
+          space_name: of?.space_name || "helper", tab_name: of?.tab_name || "", tab_index: of?.tab_index,
+        };
+      });
+    return [...shown, ...helpers];
+  }
+
+  /** How a running agent is named on cards: its space and tab, or "helper x of <space>". */
+  agentWhere(a) {
+    const tab = (b) => `${b.space_name}${b.tab_name && !/^\d+$/.test(b.tab_name) ? " · " + b.tab_name : ""}`;
+    if (!a.helper) return tab(a);
+    return `helper ${a.name || a.address}${a.of ? " of " + tab(a.of) : ""}`;
   }
 
   /** Ledger projects joined with live state, newest first. Cached per data + agents. */
@@ -212,7 +245,7 @@ export default class Projects extends View {
     const d = this.data;
     if (!d?.ledger) return [];
     const live = this.liveAgents();
-    const key = d.generated_at + "|" + live.map((a) => `${a.address}:${a.status}:${a.cwd}`).join(",");
+    const key = d.generated_at + "|" + live.map((a) => `${a.address}:${a.status}:${a.since}:${a.cwd}`).join(",");
     if (this._key === key) return this._projects;
     const list = d.ledger.projects || [];
     const folders = [];
@@ -221,25 +254,31 @@ export default class Projects extends View {
     const owner = (cwd) => folders.find(([f]) => within(cwd, f))?.[1] || null;
     const byProject = {};
     for (const a of live) {
-      const pid = owner(a.cwd);
+      // A helper working in a folder no project claims (a spike, a scratch clone) counts
+      // for the project of the agent that started it.
+      const pid = owner(a.cwd) || (a.helper && a.of ? owner(a.of.cwd) : null);
       if (pid) (byProject[pid] ||= []).push(a);
     }
-    const now = Date.now();
     const out = list.map((p) => {
       const L = d.live?.projects?.[p.id] || { conversations: [], git: {}, weeks: [] };
       const running = byProject[p.id] || [];
       const convs = L.conversations || [];
-      const lastConv = convs.length ? convs[0].last_used * 1000 : 0;
-      const last = running.length ? now : Math.max(dateMs(p.last_activity), lastConv);
+      const lastConv = convs.length ? Math.max(...convs.map((c) => (c.last_used || 0) * 1000)) : 0;
+      // Last activity: its newest conversation (a running one's transcript is written at
+      // every message) or the last status change of an agent there.
+      const lastAgent = Math.max(0, ...running.map((a) => a.since || 0));
+      const last = Math.max(dateMs(p.last_activity), lastConv, lastAgent);
+      const busy = running.some((a) => a.status === "working" || a.status === "blocked");
       const age = (startOfToday() - last) / DAY_MS;
       const group = running.length || age < 7 ? "now" : age <= 30 ? "month" : age <= 183 ? "earlier" : "dormant";
       const waiting = convs.filter((c) => !c.running);
       const expiring = waiting.filter((c) => c.days_left != null && c.days_left <= 7);
       const soonest = waiting.filter((c) => c.days_left != null).sort((a, b) => a.days_left - b.days_left)[0] || null;
       const gitWarn = Object.entries(L.git || {}).map(([path, s]) => [path, gitWarning(s)]).filter(([, w]) => w);
-      return { ...p, L, running, convs, waiting, expiring, soonest, gitWarn, last, group, handoffs: p.open_handoffs || [] };
+      return { ...p, L, running, convs, waiting, expiring, soonest, gitWarn, last, busy, group, handoffs: p.open_handoffs || [] };
     });
-    out.sort((a, b) => b.last - a.last);
+    // Projects with an agent working or waiting for Pierre first, then the most recent activity.
+    out.sort((a, b) => (b.busy - a.busy) || (b.last - a.last));
     this._key = key;
     this._projects = out;
     return out;
@@ -616,7 +655,7 @@ export default class Projects extends View {
     const els = [];
     if (!compact) {
       for (const a of x.running.slice(0, 3)) {
-        const where = `${a.space_name}${a.tab_name && !/^\d+$/.test(a.tab_name) ? " · " + a.tab_name : ""}`;
+        const where = this.agentWhere(a);
         els.push(this.badge(`ag-${x.id}-${a.address}`, [this.statusDot(a.status), this.programIcon(a),
           div().text_color(a.status === "blocked" ? t.foreground : t.muted).child(STATUS_WORD[a.status] || a.status),
           div().text_color(t.dim).child(`· ${where}`)], `${AGENT_LABEL[a.agent]} in ${where} (${a.address}) · click to focus`)
@@ -801,7 +840,7 @@ export default class Projects extends View {
       sections.push(this.dsection("Running agents", String(x.running.length), ...x.running.map((a) => row(`ra-${a.address}`,
         this.programIcon(a, 15),
         h_flex().flex_1().min_w(0).gap(6).items_center()
-          .child(div().truncate().text_size(12.5).text_color(t.foreground).child(`${a.space_name} · ${a.tab_name || a.tab_index}`))
+          .child(div().truncate().text_size(12.5).text_color(t.foreground).child(a.helper ? this.agentWhere(a) : `${a.space_name} · ${a.tab_name || a.tab_index}`))
           .child(div().font_family(MONO).text_size(11).text_color(t.dim).child(a.address)),
         this.badge(`rs-${a.address}`, [this.statusDot(a.status), div().child(`${STATUS_WORD[a.status] || a.status}${a.since ? " " + shortAgo(a.since) : ""}`)]),
         this.button(`rf-${a.address}`, "Focus", () => this.focusAgent(a))))));
