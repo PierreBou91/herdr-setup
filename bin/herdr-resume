@@ -123,6 +123,7 @@ cmd_snapshot() {
   for a in $AGENTS; do apps="$apps $(agent_app "$a")"; done
   for t in $(hc ls --json 2>/dev/null | jq -r --arg apps "$apps" \
       '($apps | split(" ") | map(select(. != ""))) as $k | .terminals[] | select((.agent // "") as $g | $k | index($g)) | .address'); do
+    case "$t" in */*) continue ;; esac   # another machine's terminal: its own herdr-resume records it
     j=$(hc get "$t" --json 2>/dev/null) || continue
     pid=$(jq -r '.foreground.pid // empty' <<<"$j")
     argv0=$(jq -r '.foreground.argv[0] // empty' <<<"$j")

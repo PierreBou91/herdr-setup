@@ -31,7 +31,8 @@ else
 fi
 
 restart_one() {
-  local t=$1 j state pid argv0 ag sid flags screen line i
+  local t=$1 j state pid argv0 ag sid flags screen line i m
+  m=$(agent_machine_of "$t")   # another Herdr machine: its process and files are there
   j=$(hc get "$t" --json 2>/dev/null) || { echo "$t failed: no such terminal"; return; }
   state=$(jq -r '.status.state // .status // "none"' <<<"$j")
   case "$state" in
@@ -45,9 +46,9 @@ restart_one() {
   if [ -z "$pid" ] || ! ag=$(agent_of_argv0 "$argv0"); then
     echo "$t skipped: no known coding agent is running in it"; return
   fi
-  sid=$(agent_session_of_pid "$ag" "$pid")
+  sid=$(agent_session_of_pid "$ag" "$pid" "$m")
   [ -n "$sid" ] || { echo "$t skipped: no session record for $(agent_label "$ag") (pid $pid)"; return; }
-  if agent_busy "$ag" "$pid"; then echo "$t skipped: working"; return; fi
+  if agent_busy "$ag" "$pid" "$m"; then echo "$t skipped: working"; return; fi
 
   # Never lose a draft: the agent's input line must be empty (or a placeholder).
   screen=$(hc read "$t" --lines 0 2>/dev/null)
@@ -62,8 +63,8 @@ restart_one() {
   fi
 
   hc send "$t" "/exit" >/dev/null 2>&1 || { echo "$t failed: couldn't send /exit"; return; }
-  for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-  if kill -0 "$pid" 2>/dev/null; then echo "$t failed: $(agent_label "$ag") didn't exit within 20 s"; return; fi
+  for i in $(seq 1 40); do agent_alive "$pid" "$m" || break; sleep 0.5; done
+  if agent_alive "$pid" "$m"; then echo "$t failed: $(agent_label "$ag") didn't exit within 20 s"; return; fi
   sleep 1   # let the shell draw its prompt
   if hc send "$t" "$line" >/dev/null 2>&1; then
     echo "$t restarted: $line"

@@ -117,36 +117,55 @@ agent_resume_line() {
   esac
 }
 
-# agent_session_of_pid <agent> <pid>: the session id of the agent running as <pid>.
+# --- Where an agent runs ----------------------------------------------------
+# A terminal on another Herdr machine is addressed <machine>/<id>: its process
+# and its files are there, so the lookups below run there (hc exec --on).
+
+agent_machine_of() {   # agent_machine_of <terminal address>: "" for this machine
+  case "$1" in */*) printf '%s\n' "${1%%/*}" ;; *) echo "" ;; esac
+}
+agent_sh() {   # agent_sh <machine or ""> <shell snippet>
+  if [ -z "$1" ]; then bash -c "$2"; else hc exec --on "$1" "$2"; fi
+}
+agent_alive() {   # agent_alive <pid> [machine]: true while that process exists
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  agent_sh "${2:-}" "kill -0 $1" >/dev/null 2>&1
+}
+# Claude Code's record of the session running as <pid>.
+claude_session_json() {   # claude_session_json <pid> [machine]
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  agent_sh "${2:-}" "cat \"\$HOME/.claude/sessions/$1.json\"" 2>/dev/null
+}
+
+# agent_session_of_pid <agent> <pid> [machine]: the session id of the agent running as <pid>.
 agent_session_of_pid() {
-  local a=$1 pid=$2 f
+  local a=$1 pid=$2 m=${3:-} f
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   case "$a" in
-    claude) jq -re '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null ;;
+    claude) claude_session_json "$pid" "$m" | jq -re '.sessionId // empty' 2>/dev/null ;;
     codex)
       # The session file it holds open (Linux /proc, else lsof); its first
       # record names the session.
-      if [ -d "/proc/$pid/fd" ]; then
-        f=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -o '/[^ ]*/sessions/[^ ]*rollout-[^ ]*\.jsonl' | head -n 1)
-      else
-        f=$(lsof -p "$pid" -Fn 2>/dev/null | sed -n 's/^n\(.*rollout-.*\.jsonl\)$/\1/p' | head -n 1)
-      fi
-      [ -n "$f" ] && head -n 1 "$f" 2>/dev/null | jq -re 'select(.type == "session_meta") | .payload.id // empty' ;;
+      f=$(agent_sh "$m" "if [ -d /proc/$pid/fd ]; then ls -l /proc/$pid/fd; else lsof -p $pid -Fn; fi" 2>/dev/null \
+        | grep -o '/[^ ]*/sessions/[^ ]*rollout-[^ ]*\.jsonl' | head -n 1)
+      [[ "$f" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+      agent_sh "$m" "head -n 1 '$f'" 2>/dev/null | jq -re 'select(.type == "session_meta") | .payload.id // empty' ;;
     *) return 1 ;;
   esac
 }
 
-# agent_cwd_of_pid <agent> <pid>: the folder its session runs in, if it records one.
+# agent_cwd_of_pid <agent> <pid> [machine]: the folder its session runs in, if it records one.
 agent_cwd_of_pid() {
   case "$1" in
-    claude) jq -re '.cwd // empty' "$HOME/.claude/sessions/$2.json" 2>/dev/null ;;
+    claude) claude_session_json "$2" "${3:-}" | jq -re '.cwd // empty' 2>/dev/null ;;
     *) return 1 ;;
   esac
 }
 
-# agent_busy <agent> <pid>: true when the agent says it's working (beyond Herdr's status).
+# agent_busy <agent> <pid> [machine]: true when the agent says it's working (beyond Herdr's status).
 agent_busy() {
   case "$1" in
-    claude) [ "$(jq -r '.status // empty' "$HOME/.claude/sessions/$2.json" 2>/dev/null)" = busy ] ;;
+    claude) [ "$(claude_session_json "$2" "${3:-}" | jq -r '.status // empty' 2>/dev/null)" = busy ] ;;
     *) return 1 ;;
   esac
 }
